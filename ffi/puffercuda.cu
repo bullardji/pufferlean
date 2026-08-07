@@ -2046,7 +2046,8 @@ __global__ void k_mg_fused_step_w(const float* __restrict__ dP, const void* __re
     float* traj, long trajRow0, long sStep, long T_traj, float* st, long LHs, const double* terms,
     double* sampOut, long sampCount, long rowBase, unsigned long long rng,
     double* cAct, double* cLogp, double* cVal0, double* cValue,
-    double* outAsm, int nRows, int D, int H, int L, int A, const unsigned long long* rngDev, unsigned long long tOff);
+    double* outAsm, int nRows, int D, int H, int L, int A, int K, const int* __restrict__ headSizes,
+    const unsigned long long* rngDev, unsigned long long tOff);
 #define MG_WFR_DECL 16
 static int mg_wmma(void);
 static size_t mg_wmma_shbytes(int D,int H,int L,int A);
@@ -2093,7 +2094,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mingru_step(
       k_cpyf<<<GG(N*L*H),B>>>(dSt,dStInF,(long)N*L*H);
       if(shbWv && mg_wmma_optin(shbWv))
         k_mg_fused_step_w<<<(int)((N+15)/16),512,shbWv>>>(dP, dObsF, 0, 16, NULL,0,0,0, dSt,(long)L*H, NULL,
-          NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, NULL, 0ULL);
+          NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, 1,NULL, NULL, 0ULL);
       else
         k_mg_fused_step<<<(int)((N+MG_FR-1)/MG_FR),(int)((8*H<=1024)?8*H:4*H),shb>>>(dP, dObsF, 0, MG_FR, NULL,0,0,0, dSt,(long)L*H, NULL,
           NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, NULL, 0ULL);
@@ -2537,224 +2538,13 @@ static void mg_pub_wencpad(const float* dP, int H, int D, int L, int A){
     else if(pubBf){ __nv_bfloat16* nul=NULL; cudaMemcpyToSymbol(c_wEncBf,&nul,sizeof(void*)); pubBf=NULL; }
   } else if(pubBf){ __nv_bfloat16* nul=NULL; cudaMemcpyToSymbol(c_wEncBf,&nul,sizeof(void*)); pubBf=NULL; }
 }
+/* headSizes==NULL ⇒ single-discrete (A = action count, d_mg_sample_row); non-NULL ⇒ multi-discrete
+   (A = W = Σ headSizes, K heads, d_mg_sample_row_md). Everything before the sampling tail is width-
+   generic in A, so the two share one body; the samplers stay separate because they are NOT the same
+   function at K==1 (different rng stream — the md draw mixes in (head+1)·G2 — and the f32 c_mgSampF32
+   tier is single-discrete only). The shared-memory layout is decided by the same
+   mg_wmma_shbytes(D,H,L,A) the host calls, so a shape it rejects never reaches a launch. */
 __global__ void k_mg_fused_step_w(const float* __restrict__ dP, const void* __restrict__ obsF, int obsKind, int FR,
-    float* traj, long trajRow0, long sStep, long T_traj, float* st, long LHs, const double* terms,
-    double* sampOut, long sampCount, long rowBase, unsigned long long rng,
-    double* cAct, double* cLogp, double* cVal0, double* cValue,
-    double* outAsm, int nRows, int D, int H, int L, int A,
-    const unsigned long long* rngDev, unsigned long long tOff){
-  /* graph-friendly rng: when rngDev is set, the effective per-step seed is *rngDev + tOff (the
-     per-update rolloutRng lives in the device scalar, the per-step offset t·N·G is BAKED into the
-     capturing graph) — the same u64 the eager launch passes as `rng`, so replay is bit-identical. */
-  if(rngDev) rng=*rngDev+tOff;
-  extern __shared__ float sh[];
-  /* big-H mode: when the FULL layout (encoder weights staged) would blow the 90KB budget, skip the
-     encoder staging and read wEnc global-direct in the encoder dot (a pure copy elision — same values,
-     same order, bit-identical; rows are L2-hot across the rpp passes). wbuf then only holds the heads.
-     The host's mg_wmma_shbytes computes the SAME predicate, so layout and allocation always agree. */
-  int wbufSz=H*(D+1); { int d=(A+1)*(H+1); if(d>wbufSz) wbufSz=d; }
-  int encStaged=1;
-  { long tot=4L*((long)wbufSz + (long)FR*3*H + (long)FR*D + (long)FR*H + (long)FR*(A+1) + FR)
-             +2L*FR*H+32;   /* + the bf16-tile RESERVE — matches the host's gate-independent predicate */
-    if(tot>90*1024){ encStaged=0; wbufSz=(int)((((A+1)*(H+1))+7)&~7); } }   /* pad: ySh/hSh 256-bit-aligned */
-  int Ds = encStaged? D : ((D+7)&~7);   /* big-H: fragment-legal obs stride (pad cols zeroed below) */
-  float* wbuf=sh; float* ySh=sh+wbufSz; float* obsSh=ySh+(size_t)FR*3*H;
-  float* hSh=obsSh+FR*Ds; float* lgSh=hSh+FR*H; float* termSh=lgSh+FR*(A+1);
-  int tid=threadIdx.x, r0=tid/H, j=tid%H, rpp=blockDim.x/H, warp=tid>>5;
-  long row0=(long)blockIdx.x*FR;
-  int nr=(int)((nRows-row0)<FR?(nRows-row0):FR); if(nr<=0) return;
-  if(tid<nr) termSh[tid]=(terms && terms[row0+tid]!=0.0)?1.0f:0.0f;
-  for(int i=tid;i<FR*H;i+=blockDim.x) if(i>=nr*H) hSh[i]=0.0f;   /* zero ALL tail rows the fragments read
-     (the old single-shot `if(tid...)` covered only blockDim elements — latent for nRows%FR!=0) */
-  size_t wEncSz=(size_t)H*D, layerSz=(size_t)3*H*H;
-  const float* wEnc=dP; const float* bEnc=dP+wEncSz; const float* layers=dP+wEncSz+H;
-  const float* wDec=layers+(size_t)L*layerSz; const float* bDec=wDec+(size_t)A*H;
-  const float* wVal=bDec+A; const float* bVal=wVal+H;
-  /* obs tile (+ traj scatter) — as the plain kernel */
-  if(obsKind==1 && (D&3)==0){
-    const uchar4* ob=(const uchar4*)obsF; int D4=D>>2;
-    for(int i4=tid;i4<nr*D4;i4+=blockDim.x){ int r=i4/D4, k4=i4%D4;
-      uchar4 w=ob[(row0+r)*(long)D4+k4]; int k=4*k4;
-      float v0=(float)w.x,v1=(float)w.y,v2=(float)w.z,v3=(float)w.w;
-      float* os=obsSh+r*Ds+k; os[0]=v0; os[1]=v1; os[2]=v2; os[3]=v3;
-      if(traj){ float* tj=traj+((trajRow0+row0+r)*T_traj+sStep)*D+k; tj[0]=v0; tj[1]=v1; tj[2]=v2; tj[3]=v3; } }
-  } else if(obsKind==1){                       /* u8, ANY D: tile-linear aligned loads (see d_mg_obs_u8_tile) */
-    d_mg_obs_u8_tile((const unsigned char*)obsF, obsSh, Ds, traj, trajRow0, row0, sStep, T_traj, nr, D, tid, blockDim.x);
-  } else if(obsKind==2 && (D&1)==0){
-    const unsigned int* ob=(const unsigned int*)obsF; int D2=D>>1;
-    for(int i2=tid;i2<nr*D2;i2+=blockDim.x){ int r=i2/D2, k2=i2%D2;
-      unsigned int w=ob[(row0+r)*(long)D2+k2]; int k=2*k2;
-      __nv_bfloat16 lo=*(__nv_bfloat16*)&w, hi=*(((__nv_bfloat16*)&w)+1);
-      float v0=__bfloat162float(lo), v1=__bfloat162float(hi);
-      float* os=obsSh+r*Ds+k; os[0]=v0; os[1]=v1;
-      if(traj){ float* tj=traj+((trajRow0+row0+r)*T_traj+sStep)*D+k; tj[0]=v0; tj[1]=v1; } }
-  } else
-  for(int i=tid;i<nr*D;i+=blockDim.x){ int r=i/D, k=i%D; long oi=(row0+r)*(long)D+k;
-    float v = (obsKind==1)? (float)((const unsigned char*)obsF)[oi]
-            : (obsKind==2)? __bfloat162float(((const __nv_bfloat16*)obsF)[oi])
-            : ((const float*)obsF)[oi];
-    obsSh[r*Ds+k]=v; if(traj) traj[((trajRow0+row0+r)*T_traj+sStep)*D+k]=v; }
-  /* encoder — scalar-exact when staged (h≤64 envs: byte-lineage preserved). Big-H: tf32 WMMA over the
-     padded obs tile × the padded weight copy (same tier as the layers), scalar global-direct fallback
-     when the padded weights weren't prepared (c_wEncPad NULL — e.g. an uninstrumented caller). */
-  if(encStaged) for(int i=tid;i<H*D;i+=blockDim.x) wbuf[(i/D)*(D+1)+(i%D)]=wEnc[i];
-  if(!encStaged){   /* zero the pad columns + tail rows the encoder fragments read */
-    for(int i=tid;i<FR*Ds;i+=blockDim.x){ int r=i/Ds, k=i%Ds; if(k>=D || r>=nr) obsSh[i]=0.0f; } }
-  __syncthreads();
-  __nv_bfloat16* hShB=(__nv_bfloat16*)(((size_t)(termSh+FR)+31)&~(size_t)31);   /* bf16 tier only
-     (32B-aligned — wmma mptr documents a 256-bit requirement; the host's 32B reserve covers the pad) */
-  int useBf=(c_wlBf!=NULL && c_wlBfH==H && c_wlBfL>=L);
-  if(!encStaged && useBf && c_wEncBf && c_encDp==Ds && c_encH==H && (Ds&15)==0 && Ds<=H){
-    /* bf16 m16n16k16 encoder — the layer tier extended to the encoder GEMM. The obs tile converts
-       through hShB (fits: Ds<=H gate, and hSh isn't live until the accumulator stores below); u8 obs
-       values are EXACT in bf16 (integers <=256), weights get the same tier rounding as the layers. */
-    for(int i=tid;i<FR*Ds;i+=blockDim.x) hShB[i]=__float2bfloat16(obsSh[i]);
-    __syncthreads();
-    { int nT=H/16;
-      for(int nt=warp; nt<nT; nt+=(int)(blockDim.x>>5)){
-        wmma::fragment<wmma::accumulator,16,16,16,float> cfr; wmma::fill_fragment(cfr,0.0f);
-        for(int kt=0;kt<Ds/16;kt++){
-          wmma::fragment<wmma::matrix_a,16,16,16,__nv_bfloat16,wmma::row_major> afr;
-          wmma::fragment<wmma::matrix_b,16,16,16,__nv_bfloat16,wmma::col_major> bfr;
-          wmma::load_matrix_sync(afr, hShB+kt*16, Ds);
-          wmma::load_matrix_sync(bfr, c_wEncBf+(size_t)nt*16*Ds+kt*16, Ds);
-          wmma::mma_sync(cfr,afr,bfr,cfr);
-        }
-        wmma::store_matrix_sync(hSh+nt*16, cfr, H, wmma::mem_row_major);
-      } }
-    __syncthreads();
-    for(int i=tid;i<FR*H;i+=blockDim.x) hSh[i]+=bEnc[i%H];
-  } else if(!encStaged && c_wEncPad && c_encDp==Ds && c_encH==H){
-    const float* wp=c_wEncPad;
-    { int nT=H/16;
-      for(int nt=warp; nt<nT; nt+=(int)(blockDim.x>>5)){
-        wmma::fragment<wmma::accumulator,16,16,8,float> cfr; wmma::fill_fragment(cfr,0.0f);
-        for(int kt=0;kt<Ds/8;kt++){
-          wmma::fragment<wmma::matrix_a,16,16,8,wmma::precision::tf32,wmma::row_major> afr;
-          wmma::fragment<wmma::matrix_b,16,16,8,wmma::precision::tf32,wmma::col_major> bfr;
-          wmma::load_matrix_sync(afr, obsSh+kt*8, Ds);
-          wmma::load_matrix_sync(bfr, wp+(size_t)nt*16*Ds+kt*8, Ds);
-          for(int t2=0;t2<afr.num_elements;t2++) afr.x[t2]=wmma::__float_to_tf32(afr.x[t2]);
-          for(int t2=0;t2<bfr.num_elements;t2++) bfr.x[t2]=wmma::__float_to_tf32(bfr.x[t2]);
-          wmma::mma_sync(cfr,afr,bfr,cfr);
-        }
-        wmma::store_matrix_sync(hSh+nt*16, cfr, H, wmma::mem_row_major);
-      } }
-    __syncthreads();
-    for(int i=tid;i<FR*H;i+=blockDim.x) hSh[i]+=bEnc[i%H];   /* bias (tail rows get bEnc — finite, unread) */
-  } else {
-    const float* w = encStaged? (wbuf+(size_t)j*(D+1)) : (wEnc+(size_t)j*D);
-    for(int rr=r0;rr<nr;rr+=rpp){ float acc=bEnc[j];
-      if(c_mgFma) for(int k=0;k<D;k++) acc=__fmaf_rn(w[k],obsSh[rr*Ds+k],acc);
-      else        for(int k=0;k<D;k++) acc+=w[k]*obsSh[rr*Ds+k];
-      hSh[rr*H+j]=acc; }
-  }
-  __syncthreads();
-  /* layers — tf32 WMMA: y[FR x 3H] = hSh[FR x H] · Wl^T, tiles m16n16k8, f32 accumulate.
-     B-fragments load DIRECTLY FROM GLOBAL (L2-hot weights, ld=H aligned): each weight element feeds
-     exactly one fragment per block, so the shared staging round-trip (write+sync+read) the scalar
-     design needed is pure overhead here — the per-step restaging the persistent-kernel idea chased,
-     removed without any persistence. */
-  for(int l=0;l<L;l++){
-    const float* Wl=layers+(size_t)l*layerSz;
-    if(useBf){
-      /* bf16 m16n16k16: half the k-steps and fragment loads of the tf32 path — PufferLib's forward tier */
-      for(int i=tid;i<FR*H;i+=blockDim.x) hShB[i]=__float2bfloat16(hSh[i]);
-      __syncthreads();
-      int nTiles=3*H/16, nw=(int)(blockDim.x>>5);
-      for(int nt0=warp; nt0<nTiles; nt0+=2*nw){                    /* dual-tile: see the tf32 loop's note */
-        int nt1=nt0+nw; int two=(nt1<nTiles);
-        wmma::fragment<wmma::accumulator,16,16,16,float> c0,c1;
-        wmma::fill_fragment(c0,0.0f); if(two) wmma::fill_fragment(c1,0.0f);
-        for(int kt=0;kt<H/16;kt++){
-          wmma::fragment<wmma::matrix_a,16,16,16,__nv_bfloat16,wmma::row_major> afr;
-          wmma::fragment<wmma::matrix_b,16,16,16,__nv_bfloat16,wmma::col_major> b0,b1;
-          wmma::load_matrix_sync(afr, hShB+kt*16, H);
-          wmma::load_matrix_sync(b0, c_wlBf+(size_t)l*layerSz+(size_t)nt0*16*H+kt*16, H);
-          if(two) wmma::load_matrix_sync(b1, c_wlBf+(size_t)l*layerSz+(size_t)nt1*16*H+kt*16, H);
-          wmma::mma_sync(c0,afr,b0,c0);
-          if(two) wmma::mma_sync(c1,afr,b1,c1);
-        }
-        wmma::store_matrix_sync(ySh+nt0*16, c0, 3*H, wmma::mem_row_major);
-        if(two) wmma::store_matrix_sync(ySh+nt1*16, c1, 3*H, wmma::mem_row_major);
-      }
-    } else {
-    { int nTiles=3*H/16, nw=(int)(blockDim.x>>5);
-      /* DUAL-TILE per warp: at h128 nTiles(24) > warps(16), so half the warps used to run TWO serial
-         16-step k-loops, each step latency-chained on an un-prefetched L2 B-fragment load — the node-
-         level nsys profile put this kernel at 83% of ALL GPU time (~42us/launch) with exactly that
-         critical path. Pairing tiles (nt, nt+nw) in ONE k-loop halves the longest warp's chain and
-         dual-issues the two independent B-loads (L2 latency overlap), reusing one A-fragment for both.
-         BIT-IDENTICAL: each tile's fragment/convert/mma sequence is unchanged — only the warp->tile
-         mapping changed, and tiles are independent accumulators. Shapes where no warp owns two tiles
-         (e.g. h64: 12 tiles / 16 warps) degrade to exactly the old behavior. */
-      for(int nt0=warp; nt0<nTiles; nt0+=2*nw){
-        int nt1=nt0+nw; int two=(nt1<nTiles);
-        wmma::fragment<wmma::accumulator,16,16,8,float> c0,c1;
-        wmma::fill_fragment(c0,0.0f); if(two) wmma::fill_fragment(c1,0.0f);
-        for(int kt=0;kt<H/8;kt++){
-          wmma::fragment<wmma::matrix_a,16,16,8,wmma::precision::tf32,wmma::row_major> afr;
-          wmma::fragment<wmma::matrix_b,16,16,8,wmma::precision::tf32,wmma::col_major> b0,b1;
-          wmma::load_matrix_sync(afr, hSh+kt*8, H);
-          wmma::load_matrix_sync(b0, Wl+(size_t)nt0*16*H+kt*8, H);
-          if(two) wmma::load_matrix_sync(b1, Wl+(size_t)nt1*16*H+kt*8, H);
-          for(int t=0;t<afr.num_elements;t++) afr.x[t]=wmma::__float_to_tf32(afr.x[t]);
-          for(int t=0;t<b0.num_elements;t++) b0.x[t]=wmma::__float_to_tf32(b0.x[t]);
-          if(two) for(int t=0;t<b1.num_elements;t++) b1.x[t]=wmma::__float_to_tf32(b1.x[t]);
-          wmma::mma_sync(c0,afr,b0,c0);
-          if(two) wmma::mma_sync(c1,afr,b1,c1);
-        }
-        wmma::store_matrix_sync(ySh+nt0*16, c0, 3*H, wmma::mem_row_major);
-        if(two) wmma::store_matrix_sync(ySh+nt1*16, c1, 3*H, wmma::mem_row_major);
-      } }
-    }
-    __syncthreads();
-    /* gate — elementwise over nr·H, y from ySh */
-    { float hn[4], oo[4]; long si[4]; int cnt=0;
-      for(int idx=tid; idx<nr*H && cnt<4; idx+=blockDim.x){
-        int rr=idx/H, jj=idx%H;
-        const float* y=ySh+(size_t)rr*3*H;
-        float hid=y[jj], gt=y[H+jj], pj=y[2*H+jj];
-        float z=d_sigf(gt), gg=d_gactf(hid);
-        si[cnt]=(row0+rr)*LHs+(long)l*H+jj;
-        float prev=(termSh[rr]!=0.0f)? 0.0f : st[si[cnt]];
-        float hg=d_sigf(pj), hi2=hSh[rr*H+jj];
-        if(c_mgFma){ oo[cnt]=__fmaf_rn(z,gg,__fmaf_rn(-z,prev,prev));
-          hn[cnt]=__fmaf_rn(hg,oo[cnt],__fmaf_rn(-hg,hi2,hi2)); }
-        else { oo[cnt]=(1.0f-z)*prev+z*gg;
-          hn[cnt]=hg*oo[cnt]+(1.0f-hg)*hi2; }
-        cnt++;
-      }
-      __syncthreads();
-      { int c2=0; for(int idx=tid; idx<nr*H && c2<4; idx+=blockDim.x){
-          int rr=idx/H, jj=idx%H; hSh[rr*H+jj]=hn[c2]; st[si[c2]]=oo[c2]; c2++; } }
-      __syncthreads();
-    }
-  }
-  /* heads — scalar-exact */
-  for(int i=tid;i<(A+1)*H;i+=blockDim.x){ int r=i/H,c=i%H; wbuf[r*(H+1)+c]= (r<A)? wDec[i] : wVal[c]; }
-  __syncthreads();
-  for(int rr=r0;rr<nr;rr+=rpp) if(j<A+1){ const float* w=wbuf+(size_t)j*(H+1); float acc=(j<A)?bDec[j]:bVal[0];
-    if(c_mgFma) for(int k=0;k<H;k++) acc=__fmaf_rn(w[k],hSh[rr*H+k],acc);
-    else        for(int k=0;k<H;k++) acc+=w[k]*hSh[rr*H+k];
-    lgSh[rr*(A+1)+j]=acc; }
-  __syncthreads();
-  if(outAsm) for(int i=tid;i<nr*(A+1);i+=blockDim.x) outAsm[(row0)*(A+1)+i]=(double)lgSh[i];
-  if(sampOut && j==0) for(int rr=r0;rr<nr;rr+=rpp)
-    d_mg_sample_row(lgSh+rr*(A+1), A, row0+rr, rowBase, rng, sampOut, sampCount,
-                    cAct, cLogp, cVal0, cValue, trajRow0, T_traj, sStep);
-}
-/* ===== MULTI-DISCRETE fused step (K categorical heads) ==========================================
-   A VERBATIM copy of k_mg_fused_step_w above — same obs staging, same encoder tiers, same WMMA layer
-   loop, same head GEMM, same shared-memory layout with A := W = Σ headSizes — differing ONLY in the
-   sampling tail (d_mg_sample_row_md instead of d_mg_sample_row) and the two extra args it needs.
-   It is a COPY rather than a shared parameterised body on purpose: the single-discrete kernel's
-   generated code must stay bit-identical (the trainer's squared/breakout/pong traces are compared
-   byte-for-byte), and this file's other fused variants (_p, _w) are copies for the same reason.
-   Shared-memory fit is decided by the SAME mg_wmma_shbytes(D,H,L,W) the host calls, so layout and
-   allocation always agree; a shape that returns 0 there never reaches this kernel (the driver falls
-   back to the non-fused MD rollout). */
-__global__ void k_mg_fused_step_w_md(const float* __restrict__ dP, const void* __restrict__ obsF, int obsKind, int FR,
     float* traj, long trajRow0, long sStep, long T_traj, float* st, long LHs, const double* terms,
     double* sampOut, long sampCount, long rowBase, unsigned long long rng,
     double* cAct, double* cLogp, double* cVal0, double* cValue,
@@ -2957,9 +2747,14 @@ __global__ void k_mg_fused_step_w_md(const float* __restrict__ dP, const void* _
     lgSh[rr*(A+1)+j]=acc; }
   __syncthreads();
   if(outAsm) for(int i=tid;i<nr*(A+1);i+=blockDim.x) outAsm[(row0)*(A+1)+i]=(double)lgSh[i];
-  if(sampOut && j==0) for(int rr=r0;rr<nr;rr+=rpp)
-    d_mg_sample_row_md(lgSh+rr*(A+1), A, K, headSizes, row0+rr, rowBase, rng, sampOut, sampCount,
-                    cAct, cLogp, cVal0, cValue, trajRow0, T_traj, sStep);
+  if(sampOut && j==0) for(int rr=r0;rr<nr;rr+=rpp){
+    if(headSizes)
+      d_mg_sample_row_md(lgSh+rr*(A+1), A, K, headSizes, row0+rr, rowBase, rng, sampOut, sampCount,
+                         cAct, cLogp, cVal0, cValue, trajRow0, T_traj, sStep);
+    else
+      d_mg_sample_row(lgSh+rr*(A+1), A, row0+rr, rowBase, rng, sampOut, sampCount,
+                      cAct, cLogp, cVal0, cValue, trajRow0, T_traj, sStep);
+  }
 }
 #define MG_WFR 16
 static size_t mg_wmma_shbytes(int D,int H,int L,int A){
@@ -2989,11 +2784,6 @@ static size_t mg_wmma_shbytes(int D,int H,int L,int A){
 static int mg_wmma(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_MG_WMMA"); f=(e==NULL||e[0]!='0'); } return f; }
 static int mg_wmma_optin(size_t shb){ static int state=0;
   if(state==0) state=(cudaFuncSetAttribute(k_mg_fused_step_w, cudaFuncAttributeMaxDynamicSharedMemorySize,(int)(96*1024))==cudaSuccess)?1:-1;
-  return (shb<=48*1024) || state==1; }
-/* same one-shot 96KB opt-in for the MULTI-DISCRETE twin (the attribute is per-FUNCTION, so the
-   single-discrete call above does NOT cover it — an uncovered >48KB launch fails silently). */
-static int mg_wmma_optin_md(size_t shb){ static int state=0;
-  if(state==0) state=(cudaFuncSetAttribute(k_mg_fused_step_w_md, cudaFuncAttributeMaxDynamicSharedMemorySize,(int)(96*1024))==cudaSuccess)?1:-1;
   return (shb<=48*1024) || state==1; }
 /* shared bytes + launch guard for the fused kernel; returns 0 if the config doesn't fit (caller falls back) */
 static size_t mg_fused_shbytes_fr(int D,int H,int L,int A,int FR){
@@ -3418,7 +3208,7 @@ static void mg_wide_bf_body(int b){
   #undef WMG
 }
 /* ---- MULTI-DISCRETE buffer worker: the K-head twin of mg_buf_worker's FUSED arm ------------------
-   Same cycle, same machinery: pinned zero-copy obs staging → ONE k_mg_fused_step_w_md launch (obs
+   Same cycle, same machinery: pinned zero-copy obs staging → ONE k_mg_fused_step_w launch (obs
    traj scatter + encoder + L gate layers with the folded terminal reset + heads + per-head sample +
    the folded resident-column writes) → ONE K-wide action D2H → threaded CPU env-step (optionally
    fanned out through the per-buffer mgsub pool) → pinned rew/term planes; and the per-(t,buf)
@@ -3471,7 +3261,7 @@ static void mg_buf_worker_md(int b){
     const unsigned long long* fgDev=NULL; unsigned long long fgOff=0;
     int fgLaunched=0;
     auto fusedL=[&](void){
-      k_mg_fused_step_w_md<<<(int)((nb+15)/16),512,shbW,st>>>(p->dP, zc? obsHost : (const void*)(p->dObsF+rb*D), okind, 16,
+      k_mg_fused_step_w<<<(int)((nb+15)/16),512,shbW,st>>>(p->dP, zc? obsHost : (const void*)(p->dObsF+rb*D), okind, 16,
         p->dMGTraj, rb, (long)s, T, dSt, (long)LH, tg,
         sampOut, (long)nb, rb, seed,
         g_dcAct, g_dcLogp, g_dcVal0, g_dcValue,
@@ -3588,7 +3378,7 @@ static void* mg_buf_worker(void* arg){
           p->dMGTraj, rb, (long)s, T, dSt, (long)LH, tg,
           p->dO+3*rb, (long)nb, rb, seed,
           p->dcOK?g_dcAct:NULL, p->dcOK?g_dcLogp:NULL, p->dcOK?g_dcVal0:NULL, p->dcOK?g_dcValue:NULL,
-          NULL, (int)nb, (int)D, H, L, A, fgDev, fgOff);
+          NULL, (int)nb, (int)D, H, L, A, 1,NULL, fgDev, fgOff);
       else
       k_mg_fused_step<<<(int)((nb+MG_FR-1)/MG_FR),bd,shbF,st>>>(p->dP, zc? obsHost : (const void*)(p->dObsF+rb*D), okind, MG_FR,
         p->dMGTraj, rb, (long)s, T, dSt, (long)LH, tg,
@@ -4101,7 +3891,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
    TWO ARMS, chosen per call and both K-head correct:
 
    [A] FUSED (default when the shape fits): the K-head port of lean_cuda_plugin_rollout_mingru's fast
-       path — concurrent stream-buffers (mg_buf_worker_md), ONE k_mg_fused_step_w_md launch per (step,
+       path — concurrent stream-buffers (mg_buf_worker_md), ONE k_mg_fused_step_w launch per (step,
        buffer) doing traj-scatter + encoder + L gate layers (folded terminal reset) + heads + per-head
        sampling + resident-column writes, pinned zero-copy obs staging, a device-resident obs
        trajectory, per-(t,buf) CUDA graphs (g_fgg) and — after the first update — resident obs/state
@@ -4117,7 +3907,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
        arm ran; only throughput does.
 
    The single-discrete driver and kernels are untouched: mg_buf_worker dispatches to the K-head worker
-   on p->md (0 for every single-discrete call), and k_mg_fused_step_w_md is a separate kernel.
+   on p->md (0 for every single-discrete call), and k_mg_fused_step_w is a separate kernel.
 
    Contract:
      · obs are NOT returned — the device-resident trajectory (g_dMGObsTraj) is REQUIRED, since the BPTT
@@ -4243,7 +4033,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru_md(
      The kernel and this predicate call the SAME mg_wmma_shbytes(D,H,L,W), so a shape it rejects can
      never reach a launch with a mismatched shared-memory layout. */
   size_t shbMD=(mg_md_fused() && mg_fused() && mg_wmma())? mg_wmma_shbytes((int)D,(int)H,(int)L,(int)W) : 0;
-  int fusedArm=(N>0 && K>0 && W>0 && shbMD!=0 && mg_wmma_optin_md(shbMD) && threaded && dMGTraj!=NULL
+  int fusedArm=(N>0 && K>0 && W>0 && shbMD!=0 && mg_wmma_optin(shbMD) && threaded && dMGTraj!=NULL
                 && hbl!=NULL && eh && policyH && dP&&dSa&&dSb&&dObsF&&dHb&&dHn&&dYb&&dLg&&dVal&&dO&&dObs&&dHs&&hVal
                 && (residentIn || hStF));   /* dObs: the bootstrap's raw-transport H2D scratch */
   int nbuf=fusedArm? mg_roll_buffers((long)N) : 0;
@@ -4276,7 +4066,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru_md(
      started failing, which is exactly when a silent 10x slowdown would otherwise look like bad luck) */
   { static int lastArm=-1;
     if(lastArm!=fusedArm){ lastArm=fusedArm;
-      if(fusedArm) fprintf(stderr,"[puffer] MD MinGRU rollout: FUSED arm (k_mg_fused_step_w_md, %d buffers, %zu B shared)\n",nbuf,shbMD);
+      if(fusedArm) fprintf(stderr,"[puffer] MD MinGRU rollout: FUSED arm (k_mg_fused_step_w, %d buffers, %zu B shared)\n",nbuf,shbMD);
       else fprintf(stderr,"[puffer] MD MinGRU rollout: legacy non-fused arm (fused unavailable: "
         "shbytes=%zu wmma=%d fused=%d gate=%d threaded=%d traj=%d) — correct but slow\n",
         shbMD,mg_wmma(),mg_fused(),mg_md_fused(),threaded,dMGTraj!=NULL); } }
