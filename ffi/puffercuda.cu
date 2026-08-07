@@ -22,6 +22,18 @@
 /* env-gated (PUFFER_TS_PROFILE) wall-clock stamp for the train-step phase breakdown. */
 static double now_ms(){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
   return (double)ts.tv_sec*1e3 + (double)ts.tv_nsec*1e-6; }
+/* Fail fast on an unusable device buffer. Every site below used to zero-fill its return instead;
+   the caller cannot tell that from real data and trains on it — the same silent-garbage shape the
+   resident-contract note further down describes (healthy SPS, exit 0, learned nothing). There is no
+   recovery here: the host has no copy of what the GPU was meant to produce. Die with the VRAM state
+   that explains why. */
+static void puf_die(const char* what, const char* detail){
+  size_t freeB=0, totB=0; cudaMemGetInfo(&freeB,&totB);
+  fprintf(stderr,"[puffer] *** %s FAILED: %s\n"
+                 "[puffer] ***   VRAM free %.2f / %.2f GB. Aborting rather than returning zeros.\n",
+          what, detail, (double)freeB/1073741824.0, (double)totB/1073741824.0);
+  fflush(stderr); abort();
+}
 /* Device schedule policy, set BEFORE the context exists. On this virtualized GPU the default (Auto)
    sync waits cost ~123us/step in the wide rollout (native timers) against 24us of GPU work — the
    interrupt/yield wake path dominates. SPIN keeps the polling on-core (a few worker threads on a
@@ -53,9 +65,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_selftest(size_t n) {
     cudaDeviceSynchronize();
     cudaMemcpy(Y, d, sizeof(double)*n, cudaMemcpyDeviceToHost);
     cudaFree(d);
-  } else {
-    for (size_t i = 0; i < n; i++) Y[i] = 2.0*(double)i + 1.0;
-  }
+  } else puf_die(__func__,"no CUDA device, or device allocation failed");
   return Yo;
 }
 
@@ -117,19 +127,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_vtrace(
     k_vtrace<<<grid,block>>>(dR,dV,dT,dI,dA,(int)B,(int)T,gamma,lam,rhoClip,cClip);
     cudaDeviceSynchronize();
     cudaMemcpy(hA,dA,sizeof(double)*n,cudaMemcpyDeviceToHost);
-  } else {   /* CPU fallback: identical scan */
-    for (size_t row=0; row<B; row++) {
-      const double* rw=hR+row*T; const double* vv=hV+row*T; const double* tm=hT+row*T; const double* im=hI+row*T;
-      double* ad=hA+row*T; if (T>0) ad[T-1]=0.0; double last=0.0;
-      for (long t=(long)T-2; t>=0; t--) {
-        double nnt=(tm[t]!=0.0)?0.0:1.0; double imv=im[t];
-        double rho=imv<rhoClip?imv:rhoClip; double c=imv<cClip?imv:cClip;
-        double rr=rw[t]; double r=rr>1.0?1.0:(rr<-1.0?-1.0:rr);
-        double delta=rho*(r+gamma*vv[t+1]*nnt-vv[t]);
-        last=delta+gamma*lam*c*last*nnt; ad[t]=last;
-      }
-    }
-  }
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dR)cudaFree(dR);if(dV)cudaFree(dV);if(dT)cudaFree(dT);if(dI)cudaFree(dI);if(dA)cudaFree(dA);
   lean_dec(rew); lean_dec(val); lean_dec(term); lean_dec(imp);
   return Ao;
@@ -197,19 +195,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_vtrace_mingru(
     k_vtrace_mingru<<<grid,block>>>(dR,dV,dT,dI,dB,dA,(int)B,(int)T,gamma,lam,rhoClip,cClip);
     cudaDeviceSynchronize();
     cudaMemcpy(hA,dA,sizeof(double)*n,cudaMemcpyDeviceToHost);
-  } else {   /* CPU fallback: identical scan */
-    for (size_t row=0; row<B; row++) {
-      const double* rw=hR+row*T; const double* vv=hV+row*T; const double* tm=hT+row*T; const double* im=hI+row*T;
-      double* ad=hA+row*T; double last=0.0;
-      for (long t=(long)T-1; t>=0; t--) {
-        double nnt=(tm[t]>0.5)?0.0:1.0; double vNext=(t+1<(long)T)?vv[t+1]:hB[row];
-        double imv=im[t]; double rho=imv<rhoClip?imv:rhoClip; double c=imv<cClip?imv:cClip;
-        double rr=rw[t]; double r=rr>1.0?1.0:(rr<-1.0?-1.0:rr);
-        double delta=rho*r+gamma*vNext*nnt-vv[t];
-        last=delta+gamma*lam*c*last*nnt; ad[t]=last;
-      }
-    }
-  }
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dR)cudaFree(dR);if(dV)cudaFree(dV);if(dT)cudaFree(dT);if(dI)cudaFree(dI);if(dB)cudaFree(dB);if(dA)cudaFree(dA);
   lean_dec(rew); lean_dec(val); lean_dec(term); lean_dec(imp); lean_dec(bv);
   return Ao;
@@ -394,7 +380,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mg_vtrace(
     k_vtrace_mingru<<<grid,block>>>(g_dcRew,g_dcValue,g_dcTerm,g_dcRatio,g_dcBoot,g_dcAdv,(int)N,(int)T,gamma,lam,rhoClip,cClip);
     k_adv_l1<<<grid,block>>>(g_dcAdv,g_dcL,(int)N,(int)T);
     cudaMemcpy(hL,g_dcL,N*8,cudaMemcpyDeviceToHost);
-  } else for(size_t i=0;i<N;i++) hL[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   return lean_io_result_mk_ok(Lo);
 }
 /* ===== DEVICE prioritized sampling (the last per-minibatch host round-trip) =======================
@@ -1473,7 +1459,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_sample_actions(lean_obj_arg Yba,
     cudaMemcpy(dY,Yb,8*N*O,cudaMemcpyHostToDevice);
     k_sample_seg<<<ceildiv((long)N,256),256>>>(dY,dO,(int)N,0,(int)A,(int)O,(unsigned long long)rng,NULL);
     cudaMemcpy(out,dO,8*3*N,cudaMemcpyDeviceToHost);
-  } else for(size_t i=0;i<3*N;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dY)cudaFree(dY); if(dO)cudaFree(dO);
   lean_dec(Yba); return Oo;
 }
@@ -1508,7 +1494,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_sample_actions_md(lean_obj_arg Yba
     cudaMemcpy(dY,Yb,8*N*O,cudaMemcpyHostToDevice); cudaMemcpy(dHs,headSizes,sizeof(int)*K,cudaMemcpyHostToDevice);
     k_sample_md<<<ceildiv((long)N,256),256>>>(dY,dO,(int)N,(int)K,dHs,(int)O,(unsigned long long)rng);
     cudaMemcpy(out,dO,8*outLen,cudaMemcpyDeviceToHost);
-  } else for(size_t i=0;i<outLen;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dY)cudaFree(dY); if(dO)cudaFree(dO); if(dHs)cudaFree(dHs); free(headSizes);
   lean_dec(Yba); lean_dec(hsA); return Oo;
 }
@@ -1572,7 +1558,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mlp_ppo_grad_md(
     for(size_t i=0;i<H;i++)   g[o++]=(double)hgb1[i];
     for(size_t i=0;i<O*H;i++) g[o++]=(double)hgW2[i];
     for(size_t i=0;i<O;i++)   g[o++]=(double)hgb2[i];
-  } else for(size_t i=0;i<P;i++) g[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dX)cudaFree(dX);if(dW1)cudaFree(dW1);if(dW2)cudaFree(dW2);if(db1)cudaFree(db1);if(db2)cudaFree(db2);
   if(dH1)cudaFree(dH1);if(dOut)cudaFree(dOut);if(dPre)cudaFree(dPre);if(ddOut)cudaFree(ddOut);if(ddH1)cudaFree(ddH1);
   if(ddZ)cudaFree(ddZ);if(dgW1)cudaFree(dgW1);if(dgb1)cudaFree(dgb1);if(dgW2)cudaFree(dgW2);if(dgb2)cudaFree(dgb2);
@@ -1623,7 +1609,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_sample_actions_cont(lean_obj_arg Y
     cudaMemcpy(dY,Yb,8*N*O,cudaMemcpyHostToDevice);
     k_sample_cont<<<ceildiv((long)N,256),256>>>(dY,dO,(int)N,(int)d,(int)O,(unsigned long long)rng);
     cudaMemcpy(out,dO,8*outLen,cudaMemcpyDeviceToHost);
-  } else for(size_t i=0;i<outLen;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dY)cudaFree(dY); if(dO)cudaFree(dO);
   lean_dec(Yba); return Oo;
 }
@@ -1837,7 +1823,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mlp_ppo_grad_cont(
     for(size_t i=0;i<H;i++)   g[o++]=(double)hgb1[i];
     for(size_t i=0;i<O*H;i++) g[o++]=(double)hgW2[i];
     for(size_t i=0;i<O;i++)   g[o++]=(double)hgb2[i];
-  } else for(size_t i=0;i<P;i++) g[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dX)cudaFree(dX);if(dW1)cudaFree(dW1);if(dW2)cudaFree(dW2);if(db1)cudaFree(db1);if(db2)cudaFree(db2);
   if(dH1)cudaFree(dH1);if(dOut)cudaFree(dOut);if(dPre)cudaFree(dPre);if(ddOut)cudaFree(ddOut);if(ddH1)cudaFree(ddH1);
   if(ddZ)cudaFree(ddZ);if(dgW1)cudaFree(dgW1);if(dgb1)cudaFree(dgb1);if(dgW2)cudaFree(dgW2);if(dgb2)cudaFree(dgb2);
@@ -2115,7 +2101,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mingru_step(
     k_f2d<<<GG(N*L*H),B>>>(dOutO+N*O,dSt,(long)N*L*H);
     cudaMemcpy(out,dOutO,8*outLen,cudaMemcpyDeviceToHost);
     #undef GG
-  } else for(size_t i=0;i<outLen;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dP)cudaFree(dP);if(dHb)cudaFree(dHb);if(dHn)cudaFree(dHn);if(dYb)cudaFree(dYb);if(dSt)cudaFree(dSt);
   if(dStInF)cudaFree(dStInF);if(dLg)cudaFree(dLg);if(dVal)cudaFree(dVal);if(dObsF)cudaFree(dObsF);
   if(dObs)cudaFree(dObs);if(dStIn)cudaFree(dStIn);if(dOutO)cudaFree(dOutO);
@@ -5409,7 +5395,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_muon_step_mlp_resident(
     k_stepvec<<<ceildiv((long)O,B),B>>>(dW+ob2,dM+ob2, dW+ob2,dG+ob2,dM+ob2, lr,wd,mu,(long)O);
     cudaDeviceSynchronize();
     cudaMemcpy(out,dW,8*P,cudaMemcpyDeviceToHost);             /* new params for the host-param grad */
-  } else for(size_t i=0;i<P;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   lean_dec(gRawA);
   return lean_io_result_mk_ok(Oo);
 }
@@ -5454,7 +5440,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mlp_forward(lean_obj_arg pa, lean_
     mlp_forward_dev(h,dW1f,db1f,dW2f,db2f,dXf,(int)N,(int)D,(int)H,(int)O,bf,dPre,dH1,dOut,0);
     k_f32_to_f64<<<ceildiv((long)N*O,B),B>>>(dOutF,dOut,(long)N*O);
     cudaDeviceSynchronize(); cudaMemcpy(out,dOutF,8*N*O,cudaMemcpyDeviceToHost);
-  } else for(size_t i=0;i<N*O;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dPar)cudaFree(dPar);if(dObs)cudaFree(dObs);if(dOutF)cudaFree(dOutF);if(dW1f)cudaFree(dW1f);if(db1f)cudaFree(db1f);
   if(dW2f)cudaFree(dW2f);if(db2f)cudaFree(db2f);if(dXf)cudaFree(dXf);if(dPre)cudaFree(dPre);if(dH1)cudaFree(dH1);if(dOut)cudaFree(dOut);
   lean_dec(pa); lean_dec(obsa); return Oo;
@@ -5506,7 +5492,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_policy_load(lean_obj_arg pmA, size
 extern "C" LEAN_EXPORT lean_obj_res lean_cuda_policy_download(size_t hb, size_t P, lean_obj_arg w){
   (void)w;
   lean_object* Oo=lean_alloc_sarray(sizeof(double),2*P,2*P); double* out=lean_float_array_cptr(Oo);
-  if(hb) cudaMemcpy(out,(void*)hb,8*2*P,cudaMemcpyDeviceToHost); else for(size_t i=0;i<2*P;i++) out[i]=0.0;
+  if(!hb) puf_die(__func__,"no resident policy handle");
+  cudaMemcpy(out,(void*)hb,8*2*P,cudaMemcpyDeviceToHost);
   return lean_io_result_mk_ok(Oo);
 }
 extern "C" LEAN_EXPORT lean_obj_res lean_cuda_policy_free(size_t hb, lean_obj_arg w){
@@ -5759,7 +5746,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout(
     if(rprof) fprintf(stderr,"[roll] h2d=%.0f gpu=%.0f d2h=%.0f env+scatter=%.0f ms (cumulative)\n",R_h2d,R_gpu,R_d2h,R_env);
     for(size_t i=0;i<N*D;i++) finalObs[i]=cur[i];                   /* persistent obs for the next update */
     }
-  } else for(long i=0;i<cols;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(!wantPin){ free(hSamp); free(hA); free(hB); free(hRT); }     /* pinned buffers are the persistent cache — not freed here */
   lean_dec(obs0a);
   return lean_io_result_mk_ok(Oo);
@@ -5966,7 +5953,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_multi(
     }
     for(size_t i=0;i<N*D;i++) finalObs[i]=cur[i];                   /* persistent obs for the next update */
     }
-  } else for(long i=0;i<cols;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(!wantPin){ free(hSamp); free(hA); free(hB); free(hRT); }     /* pinned buffers are the persistent cache — not freed here */
   free(actRM);
   lean_dec(obs0a); lean_dec(hsA);
@@ -6032,7 +6019,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_cnn_forward(lean_obj_arg pa, lean_
     k_add_bias<<<ceildiv((long)N*O,B),B>>>(dOut,dOut,db2,(int)N,(int)O);
     k_f32_to_f64<<<ceildiv((long)N*O,B),B>>>(dLog,dOut,(long)N*O);
     cudaDeviceSynchronize(); cudaMemcpy(out,dLog,8*N*O,cudaMemcpyDeviceToHost);
-  } else for(size_t i=0;i<N*O;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dPar)cudaFree(dPar);if(dObs)cudaFree(dObs);if(dLog)cudaFree(dLog);if(dCW)cudaFree(dCW);if(dCB)cudaFree(dCB);
   if(dW1)cudaFree(dW1);if(db1)cudaFree(db1);if(dW2)cudaFree(dW2);if(db2)cudaFree(db2);if(dObsF)cudaFree(dObsF);
   if(dXcol)cudaFree(dXcol);if(dFeatPix)cudaFree(dFeatPix);if(dFeat)cudaFree(dFeat);if(dHh)cudaFree(dHh);if(dOut)cudaFree(dOut);
@@ -6087,7 +6074,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_sincosf(lean_obj_arg anga, size_t 
     cudaMemcpy(dA,ang,8*N,cudaMemcpyHostToDevice);
     k_sincos<<<ceildiv((long)N,256),256>>>(dA,dO,(int)N,(int)isCos);
     cudaMemcpy(out,dO,8*N,cudaMemcpyDeviceToHost);
-  } else for(size_t i=0;i<N;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   if(dA)cudaFree(dA); if(dO)cudaFree(dO);
   lean_dec(anga); return Oo;
 }
@@ -6635,7 +6622,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_lstm(
     cudaMemcpy(bootV,dO,8*(size_t)N,cudaMemcpyDeviceToHost);
     if(dObsTraj){ g_dLstmObs_valid=1; g_dLstmObs_B=(long)N; g_dLstmObs_T=(long)T; g_dLstmObs_D=(long)D; }   /* BPTT may skip obs H2D */
     #undef GD
-  } else for(long i=0;i<cols;i++) out[i]=0.0;
+  } else puf_die(__func__,"device buffer allocation failed");
   free(hSamp); free(hA); free(hB); free(hRT);
   lean_dec(paramsA); lean_dec(obs0a); lean_dec(h0a); lean_dec(c0a);
   return lean_io_result_mk_ok(Oo);
