@@ -2924,16 +2924,9 @@ static void mgbuf_init(int nbuf){
     void* ws=NULL; if(cudaMalloc(&ws,4*1024*1024)==cudaSuccess) cublasSetWorkspace(g_mgbufh[b],ws,4*1024*1024); }
   if(nbuf>g_mgbuf_ready) g_mgbuf_ready=nbuf;
 }
-/* ---- Wide-graph rollout arm (PUFFER_MG_WIDEG=1, composes with PUFFER_MG_FUSED=0 + a small
-   PUFFER_MG_ROLL_BUFFERS): CUDA-graph capture of the non-fused (GEMM) per-step chain — the piece the
-   M6 wide-GEMM refutation predates. M6's wide arm lost partly because each step paid ~12 real launches
-   (5 GEMMs + gate/bias/asm/sample kernels); capturing the step-invariant chain (forward + assemble +
-   sample, rng via a per-buffer device scalar exactly like the MLP path's g_dRbase) collapses that to
-   one graph launch. Step-VARYING launches (obs traj scatter, resident-column fold, terminal reset —
-   all take `s`) stay outside the graph, same split the MLP buffered path uses. The sampler inside the
-   graph follows the PUFFER_MG_SAMPF32 tier (default f32 — k_mingru_asm_f32 + k_sample_seg_g_f32,
-   aliasing the f64 dY scratch as float; =0 keeps the f64 k_mingru_asm + k_sample_seg_g). Re-captures
-   if the (nb,D,H,L,A) shape changes; capture failure falls back to eager launches permanently. */
+/* f32 sampler tier for the non-fused GEMM rollout arm (default ON; PUFFER_MG_SAMPF32=0 for f64):
+   k_mingru_asm_f32 + k_sample_seg_f32, aliasing the f64 dY scratch as float. Same tier the fused
+   kernels take via c_mgSampF32. */
 static int mg_sampf32_host(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_MG_SAMPF32"); f=(e==NULL||e[0]!='0')?1:0; } return f; }
 static void* mg_buf_worker(void* arg);
 /* M4a: PERSISTENT buffer-worker threads (mirrors the proven g_rp barrier pattern). Always sized to
