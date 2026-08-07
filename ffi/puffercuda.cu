@@ -1426,53 +1426,16 @@ __device__ __forceinline__ unsigned long long d_sm64(unsigned long long s){
   z = z ^ (z >> 31);
   return z;
 }
-__global__ void k_sample(const double* Yb, double* out, int N, int A, int O, unsigned long long rng){
-  int n=blockIdx.x*blockDim.x+threadIdx.x; if(n>=N) return;
-  const double* row = Yb + (long)n*O;
-  double m = row[0];
-  for(int k=1;k<A;k++) if(row[k]>m) m=row[k];
-  double z=0.0; for(int k=0;k<A;k++) z += exp(row[k]-m);
-  unsigned long long word = d_sm64(rng + ((unsigned long long)n + 1ULL)*0x9E3779B97F4A7C15ULL);  /* n+1 in 64-bit (no int overflow at N≥2³¹) */
-  double u = (double)(word >> 11) / 9007199254740992.0;       /* uniform01: top 53 bits / 2^53 */
-  double acc=0.0; int a=A-1;
-  for(int k=0;k<A;k++){ acc += exp(row[k]-m)/z; if(u < acc){ a=k; break; } }
-  out[n]     = (double)a;
-  out[N+n]   = log(exp(row[a]-m)/z);                           /* log(probs[a]) */
-  out[2*N+n] = row[A];                                         /* value head */
-}
-/* f32 twin of k_sample: reads the f32 forward logits DIRECTLY (no f32→f64 upcast) and does the softmax in
-   f32 (expf/logf) — the forward is already bf16-precision, so f64 here was doubly wasted (it was the #1
-   GPU kernel, ~22%). The rng draw `u` stays the identical f64 word, so only the softmax rounding differs
-   (a bf16-tolerance numerics change, like our other bf16 paths). Used by the rollout; the f64 k_sample
-   stays for the bit-exact sampler verify. */
-__global__ void k_sample_f32(const float* Yb, double* out, int N, int A, int O, unsigned long long rng){
-  int n=blockIdx.x*blockDim.x+threadIdx.x; if(n>=N) return;
-  const float* row = Yb + (long)n*O;
-  float m = row[0];
-  for(int k=1;k<A;k++) if(row[k]>m) m=row[k];
-  float z=0.0f; for(int k=0;k<A;k++) z += expf(row[k]-m);
-  unsigned long long word = d_sm64(rng + ((unsigned long long)n + 1ULL)*0x9E3779B97F4A7C15ULL);
-  double u = (double)(word >> 11) / 9007199254740992.0;
-  float acc=0.0f; int a=A-1;
-  for(int k=0;k<A;k++){ acc += expf(row[k]-m)/z; if(u < (double)acc){ a=k; break; } }
-  out[n]     = (double)a;
-  out[N+n]   = (double)logf(expf(row[a]-m)/z);
-  out[2*N+n] = (double)row[A];
-}
-/* f32 segmented twins (buffered rollout): compact per-segment [act;logp;val] output, global-row rng. */
-__global__ void k_sample_seg_f32(const float* Yb, double* out, int count, int rowBase, int A, int O, unsigned long long rng){
+/* Single-discrete samplers over `count` rows of compact logits, writing [act;logp;val] triples. The rng
+   draw uses the GLOBAL row index (rowBase+j), so splitting a batch into buffers reproduces the same
+   per-row draw as sampling it whole; rowBase=0 IS the whole-batch case. `rngp` (graph capture) reads the
+   seed from device memory so a per-timestep rng change needs no graph rebuild — bit-identical to passing
+   the same seed in `rng`. The f32 twin reads the f32 forward logits directly and does the softmax in f32
+   (the forward is already bf16-precision, so f64 there was doubly wasted — it was the #1 GPU kernel at
+   ~22%); the identical f64 rng word means only the softmax rounding differs. */
+__global__ void k_sample_seg_f32(const float* Yb, double* out, int count, int rowBase, int A, int O, unsigned long long rng, const unsigned long long* rngp){
   int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return;
-  const float* row = Yb + (long)j*O;
-  float m = row[0]; for(int k=1;k<A;k++) if(row[k]>m) m=row[k];
-  float z=0.0f; for(int k=0;k<A;k++) z += expf(row[k]-m);
-  unsigned long long word = d_sm64(rng + ((unsigned long long)(rowBase+j) + 1ULL)*0x9E3779B97F4A7C15ULL);
-  double u = (double)(word >> 11) / 9007199254740992.0;
-  float acc=0.0f; int a=A-1;
-  for(int k=0;k<A;k++){ acc += expf(row[k]-m)/z; if(u < (double)acc){ a=k; break; } }
-  out[j]=(double)a; out[count+j]=(double)logf(expf(row[a]-m)/z); out[2*count+j]=(double)row[A];
-}
-__global__ void k_sample_seg_g_f32(const float* Yb, double* out, int count, int rowBase, int A, int O, const unsigned long long* rngp){
-  int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return; unsigned long long rng=*rngp;
+  if(rngp) rng=*rngp;
   const float* row = Yb + (long)j*O;
   float m = row[0]; for(int k=1;k<A;k++) if(row[k]>m) m=row[k];
   float z=0.0f; for(int k=0;k<A;k++) z += expf(row[k]-m);
@@ -1486,8 +1449,9 @@ __global__ void k_sample_seg_g_f32(const float* Yb, double* out, int count, int 
    the compact block `Yb` (count rows), writing a COMPACT per-segment output [act(count); logp(count);
    val(count)] to `out`. The rng draw uses the GLOBAL row index (rowBase+j), so it is bit-identical to the
    whole-batch k_sample for the same rows. */
-__global__ void k_sample_seg(const double* Yb, double* out, int count, int rowBase, int A, int O, unsigned long long rng){
+__global__ void k_sample_seg(const double* Yb, double* out, int count, int rowBase, int A, int O, unsigned long long rng, const unsigned long long* rngp){
   int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return;
+  if(rngp) rng=*rngp;
   const double* row = Yb + (long)j*O;
   double m = row[0];
   for(int k=1;k<A;k++) if(row[k]>m) m=row[k];
@@ -1500,23 +1464,6 @@ __global__ void k_sample_seg(const double* Yb, double* out, int count, int rowBa
   out[count+j]   = log(exp(row[a]-m)/z);                       /* log(probs[a]) */
   out[2*count+j] = row[A];                                     /* value head */
 }
-/* Graph-friendly twin of k_sample_seg: rng read from device memory (*rngp) instead of a kernel arg, so the
-   per-timestep rng change doesn't require a graph rebuild — bit-identical to k_sample_seg for *rngp==rng. */
-__global__ void k_sample_seg_g(const double* Yb, double* out, int count, int rowBase, int A, int O, const unsigned long long* rngp){
-  int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return;
-  unsigned long long rng=*rngp;
-  const double* row = Yb + (long)j*O;
-  double m = row[0];
-  for(int k=1;k<A;k++) if(row[k]>m) m=row[k];
-  double z=0.0; for(int k=0;k<A;k++) z += exp(row[k]-m);
-  unsigned long long word = d_sm64(rng + ((unsigned long long)(rowBase+j) + 1ULL)*0x9E3779B97F4A7C15ULL);
-  double u = (double)(word >> 11) / 9007199254740992.0;
-  double acc=0.0; int a=A-1;
-  for(int k=0;k<A;k++){ acc += exp(row[k]-m)/z; if(u < acc){ a=k; break; } }
-  out[j]         = (double)a;
-  out[count+j]   = log(exp(row[a]-m)/z);
-  out[2*count+j] = row[A];
-}
 __global__ void k_set_u64(unsigned long long* p, unsigned long long v){ *p=v; }
 extern "C" LEAN_EXPORT lean_obj_res lean_cuda_sample_actions(lean_obj_arg Yba,
     size_t N, size_t A, size_t O, uint64_t rng){
@@ -1525,7 +1472,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_sample_actions(lean_obj_arg Yba,
   double *dY=NULL,*dO=NULL;
   if(N>0 && cudaMalloc((void**)&dY,8*N*O)==cudaSuccess && cudaMalloc((void**)&dO,8*3*N)==cudaSuccess){
     cudaMemcpy(dY,Yb,8*N*O,cudaMemcpyHostToDevice);
-    k_sample<<<ceildiv((long)N,256),256>>>(dY,dO,(int)N,(int)A,(int)O,(unsigned long long)rng);
+    k_sample_seg<<<ceildiv((long)N,256),256>>>(dY,dO,(int)N,0,(int)A,(int)O,(unsigned long long)rng,NULL);
     cudaMemcpy(out,dO,8*3*N,cudaMemcpyDeviceToHost);
   } else for(size_t i=0;i<3*N;i++) out[i]=0.0;
   if(dY)cudaFree(dY); if(dO)cudaFree(dO);
@@ -1689,8 +1636,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_sample_actions_cont(lean_obj_arg Y
    same per-row draw as the whole-batch k_sample_md/k_sample_cont, and a compact [act(K/d × count col);
    logp(count); val(count)] output so each buffer's chunk can sit back-to-back in the shared dO array
    exactly like the single-discrete case's [act;logp;val] triples do. */
-__global__ void k_sample_md_seg_f32(const float* Yb, double* out, int count, int rowBase, int K, const int* headSizes, int O, unsigned long long rng){
+__global__ void k_sample_md_seg_f32(const float* Yb, double* out, int count, int rowBase, int K, const int* headSizes, int O, unsigned long long rng, const unsigned long long* rngp){
   int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return;
+  if(rngp) rng=*rngp;
   const float* row=Yb+(long)j*O;
   const unsigned long long G=0x9E3779B97F4A7C15ULL, G2=0xD1B54A32D192ED03ULL;
   long n=rowBase+j;
@@ -1705,44 +1653,9 @@ __global__ void k_sample_md_seg_f32(const float* Yb, double* out, int count, int
     out[(long)hh*count+j]=(double)a; jointLogp += logf(expf(row[off+a]-m)/z); off+=sz; }
   out[(long)K*count+j]=(double)jointLogp; out[(long)(K+1)*count+j]=(double)row[O-1];
 }
-__global__ void k_sample_md_seg_g_f32(const float* Yb, double* out, int count, int rowBase, int K, const int* headSizes, int O, const unsigned long long* rngp){
+__global__ void k_sample_cont_seg_f32(const float* Yb, double* out, int count, int rowBase, int d, int O, unsigned long long rng, const unsigned long long* rngp){
   int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return;
-  unsigned long long rng=*rngp;
-  const float* row=Yb+(long)j*O;
-  const unsigned long long G=0x9E3779B97F4A7C15ULL, G2=0xD1B54A32D192ED03ULL;
-  long n=rowBase+j;
-  float jointLogp=0.0f; int off=0;
-  for(int hh=0;hh<K;hh++){ int sz=headSizes[hh];
-    float m=row[off]; for(int k=1;k<sz;k++) if(row[off+k]>m) m=row[off+k];
-    float z=0.0f; for(int k=0;k<sz;k++) z+=expf(row[off+k]-m);
-    unsigned long long word=d_sm64(rng + ((unsigned long long)n+1ULL)*G + ((unsigned long long)hh+1ULL)*G2);
-    double u=(double)(word>>11)/9007199254740992.0;
-    float acc=0.0f; int a=sz-1;
-    for(int k=0;k<sz;k++){ acc+=expf(row[off+k]-m)/z; if(u<(double)acc){ a=k; break; } }
-    out[(long)hh*count+j]=(double)a; jointLogp += logf(expf(row[off+a]-m)/z); off+=sz; }
-  out[(long)K*count+j]=(double)jointLogp; out[(long)(K+1)*count+j]=(double)row[O-1];
-}
-__global__ void k_sample_cont_seg_f32(const float* Yb, double* out, int count, int rowBase, int d, int O, unsigned long long rng){
-  int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return;
-  const float* row=Yb+(long)j*O;
-  const unsigned long long G=0x9E3779B97F4A7C15ULL, G2=0xD1B54A32D192ED03ULL;
-  long n=rowBase+j;
-  float logp=0.0f;
-  for(int i=0;i<d;i++){
-    float lsr=row[d+i]; float ls = lsr<CONT_LSLO?CONT_LSLO:(lsr>CONT_LSHI?CONT_LSHI:lsr);
-    unsigned long long w1=d_sm64(rng + ((unsigned long long)n+1ULL)*G + ((unsigned long long)(2*i+1))*G2);
-    unsigned long long w2=d_sm64(rng + ((unsigned long long)n+1ULL)*G + ((unsigned long long)(2*i+2))*G2);
-    double u1=(double)(w1>>11)/9007199254740992.0; if(u1<1.0e-7) u1=1.0e-7;
-    double u2=(double)(w2>>11)/9007199254740992.0;
-    float z=(float)(sqrt(-2.0*log(u1))*cos(6.283185307179586*u2));
-    float a=row[i]+expf(ls)*z;
-    out[(long)i*count+j]=(double)a; logp += -0.5f*z*z - ls - (float)CONT_HALFLOG2PI;
-  }
-  out[(long)d*count+j]=(double)logp; out[(long)(d+1)*count+j]=(double)row[O-1];
-}
-__global__ void k_sample_cont_seg_g_f32(const float* Yb, double* out, int count, int rowBase, int d, int O, const unsigned long long* rngp){
-  int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=count) return;
-  unsigned long long rng=*rngp;
+  if(rngp) rng=*rngp;
   const float* row=Yb+(long)j*O;
   const unsigned long long G=0x9E3779B97F4A7C15ULL, G2=0xD1B54A32D192ED03ULL;
   long n=rowBase+j;
@@ -2096,37 +2009,6 @@ static inline cublasStatus_t gemm_bfx_b1(cublasHandle_t h, cublasOperation_t opA
    the runtime's sync path, not GPU latency: an empty launch+sync round trips in 4.2us on this box).
    Same-device PCIe posted writes arrive in order, so the stamp lands after the sampler's actPin. */
 __global__ void k_stamp32(volatile unsigned* p, unsigned v){ if(threadIdx.x==0) *p=v; }
-/* GPU keep-warm: the rollout's ~20%% duty cycle (24us graphs every ~125us) lets DVFS drop the SM
-   clock to 232-772MHz between launches (measured mid-run), so every graph executes on a ramping
-   clock — the true identity of the "sync wall" (nsys pins clocks, which is why profiled runs were
-   mysteriously 1.5x faster). One 32-thread block spinning on %%globaltimer on a LOWEST-priority
-   stream holds the clock domain at boost for `ns` wall-nanoseconds; ~zero SM displacement. */
-__global__ void k_warm(unsigned long long ns){
-  unsigned long long t0,t; asm volatile("mov.u64 %0, %%globaltimer;":"=l"(t0)); t=t0;
-  while(t-t0<ns){ asm volatile("mov.u64 %0, %%globaltimer;":"=l"(t)); }
-}
-static void mg_warm_kick(double ms){
-  static cudaStream_t ws=NULL; static int en=-1; static cudaGraphExec_t wg=NULL;
-  if(en<0){ const char* e=getenv("PUFFER_GPU_WARM"); en=(e!=NULL&&e[0]=='1')?1:0; }   /* opt-in:
-    a MONOLITHIC 25ms spin kernel STARVED the rollout (20.7 -> 9.4M): kernel execution is
-    effectively serialized across channels here, so the hog blocked everything. This version slices
-    the warm time into 20us chunk kernels inside ONE graph — every node boundary is an interleave
-    point for real work; one graph launch covers ~`ms` of clock-pinning. */
-  if(!en) return;
-  if(!ws){ int lo=0,hi=0; cudaDeviceGetStreamPriorityRange(&lo,&hi);
-    if(cudaStreamCreateWithPriority(&ws,cudaStreamNonBlocking,lo)!=cudaSuccess){ ws=NULL; en=0; return; } }
-  if(!wg){
-    int nchunk=(int)(ms*1e3/20.0); if(nchunk<1) nchunk=1; if(nchunk>4000) nchunk=4000;
-    cudaGraph_t g=NULL; cudaStreamBeginCapture(ws,cudaStreamCaptureModeThreadLocal);
-    for(int i=0;i<nchunk;i++) k_warm<<<1,32,0,ws>>>(20000ULL);
-    if(cudaStreamEndCapture(ws,&g)!=cudaSuccess || !g || cudaGraphInstantiate(&wg,g,0)!=cudaSuccess){
-      if(g) cudaGraphDestroy(g); en=0; cudaGetLastError(); return; }
-    cudaGraphDestroy(g);
-  }
-  if(cudaStreamQuery(ws)==cudaSuccess) cudaGraphLaunch(wg,ws);   /* re-arm only when drained */
-  cudaGetLastError();
-}
-
 /* Device-resident MinGRU obs trajectory (f32, [N·T·D], segment-major row e·T+s) — mirrors the MLP's
    g_dObsTraj. The rollout scatters the per-step f32 obs here (dObsF is already (float)obs, so this is the
    SAME value the BPTT's k_d2f would produce ⇒ bit-identical); the BPTT then gathers the sampled segments'
@@ -2160,14 +2042,6 @@ __global__ void k_mg_fused_step(const float* __restrict__ dP, const void* __rest
 static int mg_fused(void);
 static size_t mg_fused_shbytes(int D,int H,int L,int A);
 static size_t mg_fused_shbytes_fr(int D,int H,int L,int A,int FR);
-__global__ void k_mg_fused_step_p(const float* __restrict__ dP, const void* __restrict__ obsF, int obsKind, int FR,
-    float* traj, long trajRow0, long sStep, long T_traj, float* st, long LHs, const double* terms,
-    double* sampOut, long sampCount, long rowBase, unsigned long long rng,
-    double* cAct, double* cLogp, double* cVal0, double* cValue,
-    double* outAsm, int nRows, int D, int H, int L, int A, const unsigned long long* rngDev, unsigned long long tOff);
-static int mg_pipe(void);
-static size_t mg_pipe_shbytes(int D,int H,int L,int A,int FR);
-static int mg_pipe_optin(size_t shb);
 __global__ void k_mg_fused_step_w(const float* __restrict__ dP, const void* __restrict__ obsF, int obsKind, int FR,
     float* traj, long trajRow0, long sStep, long T_traj, float* st, long LHs, const double* terms,
     double* sampOut, long sampCount, long rowBase, unsigned long long rng,
@@ -2179,10 +2053,6 @@ static size_t mg_wmma_shbytes(int D,int H,int L,int A);
 static int mg_wmma_optin(size_t shb);
 static void mg_pub_wencpad(const float* dP, int H, int D, int L, int A);
 static void mg_pub_wlbf(const float* dP, int H, int D, int L);
-/* stream-ordered completion stamp: runs AFTER the preceding D2H in the stream, so the host spinning on
-   the pinned flag knows the samples have landed — WITHOUT a contended cudaStreamSynchronize call and
-   WITHOUT fence_system in the hot kernel (the in-kernel zero-copy variant measured 4x kernel slowdown). */
-__global__ void k_mg_stamp(int* flagH, int stamp){ __threadfence_system(); *flagH=stamp; }
 static int mg_fused_optin(size_t shb);
 __global__ void k_cpyf(float* d, const float* s, long n);
 /* params(f64): wEnc[H·D],bEnc[H],layers[L·3H·H],wDec[A·H],bDec[A],wVal[H],bVal[1]. obs f64 N·D, state
@@ -2221,17 +2091,12 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mingru_step(
     if((shb && mg_fused_optin(shb)) || (shbWv && mg_wmma_optin(shbWv))){
       /* fused forward (in-place state: seed dSt with the input state, kernel reads prev + writes o) */
       k_cpyf<<<GG(N*L*H),B>>>(dSt,dStInF,(long)N*L*H);
-      { size_t shbW2=shbWv;
-        size_t shbP2=(shb && 8*H<=1024 && mg_pipe())? mg_pipe_shbytes((int)D,(int)H,(int)L,(int)A,MG_FR) : 0;
-        if(shbW2 && mg_wmma_optin(shbW2))
-          k_mg_fused_step_w<<<(int)((N+15)/16),512,shbW2>>>(dP, dObsF, 0, 16, NULL,0,0,0, dSt,(long)L*H, NULL,
-            NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, NULL, 0ULL);
-        else if(shbP2 && mg_pipe_optin(shbP2))
-          k_mg_fused_step_p<<<(int)((N+MG_FR-1)/MG_FR),(int)(8*H),shbP2>>>(dP, dObsF, 0, MG_FR, NULL,0,0,0, dSt,(long)L*H, NULL,
-            NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, NULL, 0ULL);
-        else
-          k_mg_fused_step<<<(int)((N+MG_FR-1)/MG_FR),(int)((8*H<=1024)?8*H:4*H),shb>>>(dP, dObsF, 0, MG_FR, NULL,0,0,0, dSt,(long)L*H, NULL,
-            NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, NULL, 0ULL); }
+      if(shbWv && mg_wmma_optin(shbWv))
+        k_mg_fused_step_w<<<(int)((N+15)/16),512,shbWv>>>(dP, dObsF, 0, 16, NULL,0,0,0, dSt,(long)L*H, NULL,
+          NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, NULL, 0ULL);
+      else
+        k_mg_fused_step<<<(int)((N+MG_FR-1)/MG_FR),(int)((8*H<=1024)?8*H:4*H),shb>>>(dP, dObsF, 0, MG_FR, NULL,0,0,0, dSt,(long)L*H, NULL,
+          NULL,0,0,0ULL, NULL,NULL,NULL,NULL, dOutO,(int)N,(int)D,(int)H,(int)L,(int)A, NULL, 0ULL);
     } else {
     gemm32(hbl,CUBLAS_OP_T,CUBLAS_OP_N,(int)H,(int)N,(int)D, dWEnc,(int)D, dObsF,(int)D, dHb,(int)H, bf);
     k_add_bias<<<GG(N*H),B>>>(dHb,dHb,dBEnc,(int)N,(int)H);
@@ -2587,172 +2452,6 @@ __global__ void k_mg_fused_step(const float* __restrict__ dP, const void* __rest
                     cAct, cLogp, cVal0, cValue, trajRow0, T_traj, sStep);
 }
 
-/* ===== cp.async PIPELINED fused step ============================================================
-   Same math, same per-element accumulation ORDER (k ascending across column-halves ⇒ BIT-IDENTICAL
-   to k_mg_fused_step) — but each stage's weight matrix streams into TWO half-buffers via cp.async,
-   overlapping the NEXT half/stage load with the CURRENT dots (the plain kernel serializes
-   load→sync→dots per stage). Requires the single-row-pass regime (blockDim==FR·H, i.e. FR==8, H≤128).
-   Choreography per stage: wait(1)/sync → dots(half0) → wait(0)/sync → issue next.h0 → dots(half1)+
-   gate→regs → sync → write hSh/state → sync → issue next.h1 — at every wait at most 2 groups are in
-   flight, and a buffer is only overwritten after the sync that proves every thread is done reading it. */
-__device__ static inline void mg_issue_half(int stage, int half, float* dst, int tid, int bdim,
-    const float* wEnc, const float* layers, const float* wDec, const float* wVal,
-    int D, int H, int L, int A, size_t layerSz){
-  int R,C; const float* base=NULL; int isHeads=0;
-  if(stage==0){ R=H; C=D; base=wEnc; }
-  else if(stage<=L){ R=3*H; C=H; base=layers+(size_t)(stage-1)*layerSz; }
-  else { R=A+1; C=H; isHeads=1; }
-  int c0=(half==0)?0:C/2; int W=(half==0)?(C/2):(C-C/2);
-  /* float4-clean stages (layers/heads: C=H, W=H/2, all %4) use ALIGNED stride W + 16B chunks — the
-     bank conflicts this would cause in the dots are eliminated by the ROTATED dot order (each thread
-     starts its k-loop at its own offset), not by odd-stride padding. Non-clean stages (encoder, odd D)
-     keep 4B chunks + odd stride + straight dot order. */
-  if(!isHeads && (C&3)==0 && (c0&3)==0 && (W&3)==0){   /* heads: wVal sits at +A·H+A floats — not 16B-aligned */
-    int W4=W>>2;
-    for(int i=tid;i<R*W4;i+=bdim){ int r=i/W4, c4=i%W4;
-      const float* srcp = isHeads? ((r<A)? wDec+(size_t)r*C+c0+4*c4 : wVal+c0+4*c4) : (base+(size_t)r*C+c0+4*c4);
-      __pipeline_memcpy_async(&dst[(size_t)r*W+4*c4], srcp, 16);
-    }
-  } else {
-    int S=(W&1)?W:W+1;
-    for(int i=tid;i<R*W;i+=bdim){ int r=i/W, c=i%W;
-      const float* srcp = isHeads? ((r<A)? wDec+(size_t)r*C+c0+c : wVal+c0+c) : (base+(size_t)r*C+c0+c);
-      __pipeline_memcpy_async(&dst[(size_t)r*S+c], srcp, 4);
-    }
-  }
-}
-__global__ void k_mg_fused_step_p(const float* __restrict__ dP, const void* __restrict__ obsF, int obsKind, int FR,
-    float* traj, long trajRow0, long sStep, long T_traj, float* st, long LHs, const double* terms,
-    double* sampOut, long sampCount, long rowBase, unsigned long long rng,
-    double* cAct, double* cLogp, double* cVal0, double* cValue,
-    double* outAsm, int nRows, int D, int H, int L, int A,
-    const unsigned long long* rngDev, unsigned long long tOff){
-  /* graph-friendly rng: when rngDev is set, the effective per-step seed is *rngDev + tOff (the
-     per-update rolloutRng lives in the device scalar, the per-step offset t·N·G is BAKED into the
-     capturing graph) — the same u64 the eager launch passes as `rng`, so replay is bit-identical. */
-  if(rngDev) rng=*rngDev+tOff;
-  extern __shared__ float sh[];
-  /* [HB0(maxHalf) | HB1(maxHalf) | obs(FR·D) | h(FR·H) | lg(FR·(A+1)) | term(FR)] */
-  int maxHalf; { int e0=(D/2&1)?(D/2):(D/2+1), e1=((D-D/2)&1)?(D-D/2):(D-D/2+1);
-    maxHalf=H*(e0>e1?e0:e1); int lh=3*H*(H/2); if(lh>maxHalf) maxHalf=lh;
-    int hsr=((H/2)&1)?(H/2):(H/2+1);
-    int hh=(A+1)*hsr; if(hh>maxHalf) maxHalf=hh; maxHalf=(maxHalf+3)&~3; }
-  float* HB0=sh; float* HB1=sh+maxHalf; float* obsSh=HB1+maxHalf;
-  float* hSh=obsSh+FR*D; float* lgSh=hSh+FR*H; float* termSh=lgSh+FR*(A+1);
-  int tid=threadIdx.x, r0=tid/H, j=tid%H, bdim=blockDim.x;
-  long row0=(long)blockIdx.x*FR;
-  int nr=(int)((nRows-row0)<FR?(nRows-row0):FR); if(nr<=0) return;
-  int act=(r0<nr); int rr=r0;
-  if(tid<nr) termSh[tid]=(terms && terms[row0+tid]!=0.0)?1.0f:0.0f;
-  size_t wEncSz=(size_t)H*D, layerSz=(size_t)3*H*H;
-  const float* wEnc=dP; const float* bEnc=dP+wEncSz; const float* layers=dP+wEncSz+H;
-  const float* wDec=layers+(size_t)L*layerSz; const float* bDec=wDec+(size_t)A*H;
-  const float* wVal=bDec+A; const float* bVal=wVal+H;
-  /* prologue: stream the encoder halves while the obs tile stages normally */
-  mg_issue_half(0,0,HB0,tid,bdim,wEnc,layers,wDec,wVal,D,H,L,A,layerSz); __pipeline_commit();
-  mg_issue_half(0,1,HB1,tid,bdim,wEnc,layers,wDec,wVal,D,H,L,A,layerSz); __pipeline_commit();
-  if(obsKind==1 && (D&3)==0){
-    const uchar4* ob=(const uchar4*)obsF; int D4=D>>2;
-    for(int i4=tid;i4<nr*D4;i4+=bdim){ int r=i4/D4, k4=i4%D4;
-      uchar4 w=ob[(row0+r)*(long)D4+k4]; int k=4*k4;
-      float v0=(float)w.x,v1=(float)w.y,v2=(float)w.z,v3=(float)w.w;
-      float* os=obsSh+r*D+k; os[0]=v0; os[1]=v1; os[2]=v2; os[3]=v3;
-      if(traj){ float* tj=traj+((trajRow0+row0+r)*T_traj+sStep)*D+k; tj[0]=v0; tj[1]=v1; tj[2]=v2; tj[3]=v3; } }
-  } else if(obsKind==1){                       /* u8, ANY D: tile-linear aligned loads (see d_mg_obs_u8_tile) */
-    d_mg_obs_u8_tile((const unsigned char*)obsF, obsSh, D, traj, trajRow0, row0, sStep, T_traj, nr, D, tid, bdim);
-  } else if(obsKind==2 && (D&1)==0){
-    const unsigned int* ob=(const unsigned int*)obsF; int D2=D>>1;
-    for(int i2=tid;i2<nr*D2;i2+=bdim){ int r=i2/D2, k2=i2%D2;
-      unsigned int w=ob[(row0+r)*(long)D2+k2]; int k=2*k2;
-      __nv_bfloat16 lo=*(__nv_bfloat16*)&w, hi=*(((__nv_bfloat16*)&w)+1);
-      float v0=__bfloat162float(lo), v1=__bfloat162float(hi);
-      float* os=obsSh+r*D+k; os[0]=v0; os[1]=v1;
-      if(traj){ float* tj=traj+((trajRow0+row0+r)*T_traj+sStep)*D+k; tj[0]=v0; tj[1]=v1; } }
-  } else
-  for(int i=tid;i<nr*D;i+=bdim){ int r=i/D, k=i%D; long oi=(row0+r)*(long)D+k;
-    float v = (obsKind==1)? (float)((const unsigned char*)obsF)[oi]
-            : (obsKind==2)? __bfloat162float(((const __nv_bfloat16*)obsF)[oi])
-            : ((const float*)obsF)[oi];
-    obsSh[r*D+k]=v; if(traj) traj[((trajRow0+row0+r)*T_traj+sStep)*D+k]=v; }
-  /* encoder */
-  { int C0=D/2, W1=D-C0, S0=(C0&1)?C0:C0+1, S1=(W1&1)?W1:W1+1;
-    float acc=0.0f;
-    __pipeline_wait_prior(1); __syncthreads();
-    if(act){ acc=bEnc[j]; const float* w=HB0+(size_t)j*S0; const float* ob=obsSh+rr*D;
-      for(int k=0;k<C0;k++) acc+=w[k]*ob[k]; }
-    __pipeline_wait_prior(0); __syncthreads();
-    mg_issue_half(1,0,HB0,tid,bdim,wEnc,layers,wDec,wVal,D,H,L,A,layerSz); __pipeline_commit();
-    if(act){ const float* w=HB1+(size_t)j*S1; const float* ob=obsSh+rr*D+C0;
-      for(int k=0;k<W1;k++) acc+=w[k]*ob[k]; hSh[rr*H+j]=acc; }
-    __syncthreads();
-    mg_issue_half(1,1,HB1,tid,bdim,wEnc,layers,wDec,wVal,D,H,L,A,layerSz); __pipeline_commit();
-  }
-  /* gate layers (stage l+1 streams while layer l computes). ALIGNED stride W + ROTATED dot order:
-     thread j starts at k2=j%W and wraps — reads hit 32 distinct banks across a warp (conflict-free
-     without padding), enabling the 16B copies. Reassociates the layer sums (tolerance-class; the
-     oracle verify covers it) — deterministic, same terms, rotated order. */
-  for(int l=0;l<L;l++){
-    int W=H/2;
-    float hid=0.0f,gate=0.0f,proj=0.0f,hnew=0.0f,o=0.0f; long sidx=0;
-    __pipeline_wait_prior(1); __syncthreads();
-    if(act){ const float *w0=HB0+(size_t)j*W, *w1=HB0+(size_t)(H+j)*W, *w2=HB0+(size_t)(2*H+j)*W;
-      const float* hv=hSh+rr*H;
-      int k2=j%W;
-      for(int k=0;k<W;k++){ float h=hv[k2]; hid+=w0[k2]*h; gate+=w1[k2]*h; proj+=w2[k2]*h;
-        k2=(k2+1==W)?0:k2+1; } }
-    __pipeline_wait_prior(0); __syncthreads();
-    mg_issue_half(l+2,0,HB0,tid,bdim,wEnc,layers,wDec,wVal,D,H,L,A,layerSz); __pipeline_commit();
-    if(act){ const float *w0=HB1+(size_t)j*W, *w1=HB1+(size_t)(H+j)*W, *w2=HB1+(size_t)(2*H+j)*W;
-      const float* hv=hSh+rr*H;
-      int k2=j%W;
-      for(int k=0;k<W;k++){ float h=hv[W+k2]; hid+=w0[k2]*h; gate+=w1[k2]*h; proj+=w2[k2]*h;
-        k2=(k2+1==W)?0:k2+1; }
-      float z=d_sigf(gate), gg=d_gactf(hid);
-      sidx=(row0+rr)*LHs+(long)l*H+j;
-      float prev=(termSh[rr]!=0.0f)? 0.0f : st[sidx];
-      o=(1.0f-z)*prev+z*gg; float hg=d_sigf(proj);
-      hnew=hg*o+(1.0f-hg)*hSh[rr*H+j]; }
-    __syncthreads();
-    if(act){ hSh[rr*H+j]=hnew; st[sidx]=o; }
-    __syncthreads();
-    mg_issue_half(l+2,1,HB1,tid,bdim,wEnc,layers,wDec,wVal,D,H,L,A,layerSz); __pipeline_commit();
-  }
-  /* heads ((A+1)×H, row A = value) — 4B/odd-stride staging (misaligned wVal), straight dot order */
-  { int W=H/2, S=(W&1)?W:W+1;
-    float acc=0.0f;
-    __pipeline_wait_prior(1); __syncthreads();
-    if(act && j<A+1){ acc=(j<A)?bDec[j]:bVal[0]; const float* w=HB0+(size_t)j*S; const float* hv=hSh+rr*H;
-      for(int k=0;k<W;k++) acc+=w[k]*hv[k]; }
-    __pipeline_wait_prior(0); __syncthreads();
-    if(act && j<A+1){ const float* w=HB1+(size_t)j*S; const float* hv=hSh+rr*H;
-      for(int k=0;k<H-W;k++) acc+=w[k]*hv[W+k]; lgSh[rr*(A+1)+j]=acc; }
-    __syncthreads();
-  }
-  if(outAsm) for(int i=tid;i<nr*(A+1);i+=bdim) outAsm[(row0)*(A+1)+i]=(double)lgSh[i];
-  if(sampOut && j==0 && act)
-    d_mg_sample_row(lgSh+rr*(A+1), A, row0+rr, rowBase, rng, sampOut, sampCount,
-                    cAct, cLogp, cVal0, cValue, trajRow0, T_traj, sStep);
-}
-static size_t mg_pipe_shbytes(int D,int H,int L,int A,int FR){
-  (void)L;
-  int e0=(D/2&1)?(D/2):(D/2+1), e1=((D-D/2)&1)?(D-D/2):(D-D/2+1);
-  long maxHalf=(long)H*(e0>e1?e0:e1); long lh=(long)3*H*(H/2); if(lh>maxHalf) maxHalf=lh;
-  long hsr=((H/2)&1)?(H/2):(H/2+1);
-  long hh=(long)(A+1)*hsr; if(hh>maxHalf) maxHalf=hh;
-  maxHalf=(maxHalf+3)&~3L;                       /* 16B-align the HB1 base */
-  long tot=4L*(2*maxHalf + (long)FR*D + (long)FR*H + (long)FR*(A+1) + FR);
-  if(H<8 || 8*H>1024 || A+1>H || (H&7) || tot>90*1024) return 0;   /* blockDim=8H, FR=8, W=H/2 %4 (16B rows) */
-  return (size_t)tot;
-}
-/* default OFF: measured a WASH at 4B chunks (36.7us vs 34.4us kernel; SPS -0.5%) — the per-element
-   cp.async issue overhead + 2 extra syncs/stage cancel the latency hiding. 16B chunks conflict with the
-   odd-stride bank layout; an XOR-swizzle would reconcile them (future work). PUFFER_MG_PIPE=1 opts in. */
-static int mg_pipe(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_MG_PIPE"); f=(e!=NULL&&e[0]=='1'); } return f; }
-static int mg_pipe_optin(size_t shb){ static int state=0;
-  if(shb<=48*1024) return 1;
-  if(state==0) state=(cudaFuncSetAttribute(k_mg_fused_step_p, cudaFuncAttributeMaxDynamicSharedMemorySize,(int)(96*1024))==cudaSuccess)?1:-1;
-  return state==1; }
-
 /* ===== tf32 TENSOR-CORE fused step ==============================================================
    The ledger shows the fused forward is bound by the shared/LSU pipe (scalar dots do ~4 shared loads
    per 3 FMAs; cp.async overlap bought nothing because staging and dots contend for the same pipe).
@@ -2792,8 +2491,6 @@ static int mg_wprec_bf(void){ static int f=-1; if(f<0){ const char* e=getenv("PU
 __global__ void k_pad_wenc(float* dst, const float* wEnc, int H, int D, int Dp){
   long i=(long)blockIdx.x*blockDim.x+threadIdx.x; if(i>=(long)H*Dp) return;
   int r=(int)(i/Dp), k=(int)(i%Dp); dst[i]=(k<D)? wEnc[(long)r*D+k] : 0.0f; }
-static void* bg(int i, size_t bytes);
-static inline int ceildiv(long n, int b);
 /* prepare + publish the padded encoder weights for the big-H WMMA encoder. Called per rollout/step call
    (re-pads from the CALLER's dP — content can never be stale); publishes NULL on allocation failure so
    the kernel falls back to the scalar encoder instead of reading freed VRAM (review-mandated). */
@@ -3416,7 +3113,6 @@ typedef struct {
   double *hSamp,*hA,*hB,*hRT,*actRM,*actPin; float *hObsF32,*hObsF32B; int f32obs;
   int dcOK;                  /* device-direct resident columns enable flag */
   double *rewPlane,*termPlane;   /* pinned [T·N] planes: workers memcpy slices; ONE per-update scatter */
-  int* flagH; int spin;   /* stream-ordered stamp-spin completion (64B-strided pinned flags; default OFF) */
   int obsKind;            /* obs TRANSPORT element: 0 f32, 1 u8 (byte envs, exact), 2 bf16 (tolerance) */
   double prof[64][8];        /* per-buffer cycle profile (PUFFER_ROLL_PROFILE=1): cast/launch/sync/act/env/scat/tail */
   double *actCol,*logpCol,*valCol,*rewCol,*termCol;
@@ -3448,10 +3144,7 @@ static void mgbuf_init(int nbuf){
    graph follows the PUFFER_MG_SAMPF32 tier (default f32 — k_mingru_asm_f32 + k_sample_seg_g_f32,
    aliasing the f64 dY scratch as float; =0 keeps the f64 k_mingru_asm + k_sample_seg_g). Re-captures
    if the (nb,D,H,L,A) shape changes; capture failure falls back to eager launches permanently. */
-static int mg_wideg(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_MG_WIDEG"); f=(e!=NULL&&e[0]=='1')?1:0; } return f; }
 static int mg_sampf32_host(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_MG_SAMPF32"); f=(e==NULL||e[0]!='0')?1:0; } return f; }
-static cudaGraphExec_t g_mgg[MAXBUF_MG]; static int g_mgg_ok[MAXBUF_MG];
-static unsigned long long* g_mgg_rng[MAXBUF_MG]; static long g_mgg_key[MAXBUF_MG];
 static void* mg_buf_worker(void* arg);
 /* M4a: PERSISTENT buffer-worker threads (mirrors the proven g_rp barrier pattern). Always sized to
    MAXBUF_MG (16) — nbuf varies call-to-call (adaptive on N), but the barrier's party count must be
@@ -3641,7 +3334,7 @@ static void wbf_issue_chain(mgbufpool_t* p, int b, long s, int inclObs){
 }
 static void mg_wide_bf_body(int b){
   mgbufpool_t* p=&g_mgbp;
-  long D=p->D,T=p->T,N=p->N,LH=p->LH; int L=p->L; (void)L;
+  long D=p->D,T=p->T,N=p->N,LH=p->LH;
   long rb=p->rowBase[b], nb=p->rowN[b]; int elo=p->envLo[b], ehi=p->envHi[b];
   int E=1; { int tot=mg_env_threads_total(); if(tot<=0) tot=16;   /* wide buffers NEED env fan-out */
     if(tot>p->nbuf) E=tot/p->nbuf; if(E<1) E=1; }
@@ -3859,8 +3552,6 @@ static void* mg_buf_worker(void* arg){
   int plainM=(shbF!=0 && mg_fused_optin(shbF));
   int fusedM=plainM;   /* extended below: the WMMA variant can fit where the plain layout cannot (big H) */
   int bd=(8*H<=1024)?8*H:4*H;                    /* 8 rows/pass (one sync-pass per layer) when H≤128 */
-  size_t shbP=(fusedM && mg_pipe() && bd==8*H)? mg_pipe_shbytes((int)D,H,L,A,MG_FR) : 0;
-  int pipeM=(shbP!=0 && mg_pipe_optin(shbP));    /* cp.async pipelined variant (bit-identical) */
   size_t shbW=(mg_fused() && mg_wmma())? mg_wmma_shbytes((int)D,H,L,A) : 0;
   int wmmaM=(shbW!=0 && mg_wmma_optin(shbW));    /* tf32 tensor-core variant (tolerance-class) */
   fusedM=(plainM || wmmaM);   /* the non-wmma launch arm is reached only when plainM (wmmaM checked first) */
@@ -3898,12 +3589,6 @@ static void* mg_buf_worker(void* arg){
           p->dO+3*rb, (long)nb, rb, seed,
           p->dcOK?g_dcAct:NULL, p->dcOK?g_dcLogp:NULL, p->dcOK?g_dcVal0:NULL, p->dcOK?g_dcValue:NULL,
           NULL, (int)nb, (int)D, H, L, A, fgDev, fgOff);
-      else if(pipeM)
-        k_mg_fused_step_p<<<(int)((nb+MG_FR-1)/MG_FR),bd,shbP,st>>>(p->dP, zc? obsHost : (const void*)(p->dObsF+rb*D), okind, MG_FR,
-          p->dMGTraj, rb, (long)s, T, dSt, (long)LH, tg,
-          p->dO+3*rb, (long)nb, rb, seed,
-          p->dcOK?g_dcAct:NULL, p->dcOK?g_dcLogp:NULL, p->dcOK?g_dcVal0:NULL, p->dcOK?g_dcValue:NULL,
-          NULL, (int)nb, (int)D, H, L, A, fgDev, fgOff);
       else
       k_mg_fused_step<<<(int)((nb+MG_FR-1)/MG_FR),bd,shbF,st>>>(p->dP, zc? obsHost : (const void*)(p->dObsF+rb*D), okind, MG_FR,
         p->dMGTraj, rb, (long)s, T, dSt, (long)LH, tg,
@@ -3912,7 +3597,7 @@ static void* mg_buf_worker(void* arg){
         NULL, (int)nb, (int)D, H, L, A, fgDev, fgOff);
       };
       long fgi=(long)s*p->nbuf+b;
-      int useFG=(p->dcOK && !p->spin && g_fgg && g_fgg_ok && g_fgrng && fgi<g_fgg_cap && g_fgg_ok[fgi]>=0);
+      int useFG=(p->dcOK && g_fgg && g_fgg_ok && g_fgrng && fgi<g_fgg_cap && g_fgg_ok[fgi]>=0);
       if(useFG){
         if(g_fgg_ok[fgi]==1){ cudaGraphLaunch(g_fgg[fgi],st); fgLaunched=1; }
         else {
@@ -3930,62 +3615,28 @@ static void* mg_buf_worker(void* arg){
     } else {
       if(p->dMGTraj) k_scatter_mg_obs<<<MG(nb*D),B,0,st>>>(p->dMGTraj, p->dObsF+rb*D, rb, nb, (long)s, T, D);
       int sf32=mg_sampf32_host();
-      auto gemmChain=[&](int devRng, unsigned long long seedArg){
+      auto gemmChain=[&](unsigned long long seedArg){
         mingru_fwd_dev(h, p->dP, p->dObsF+rb*D, dSt, dSt, p->dHb+rb*H, p->dHn+rb*H, p->dYb+rb*3*H, p->dLg+rb*A, p->dVal+rb, (int)nb, (int)D, H, L, A, bf, st);
         if(sf32){                                                  /* f32 sampler tier (PUFFER_MG_SAMPF32, default) —
                                                                       aliases the f64 dY scratch as float (write-then-read, same stream) */
           float* yf=(float*)(p->dY)+rb*O;
           k_mingru_asm_f32<<<MG(nb*O),B,0,st>>>(p->dLg+rb*A, p->dVal+rb, yf, (int)nb, A, O);
-          if(devRng) k_sample_seg_g_f32<<<MG(nb),B,0,st>>>(yf, p->dO+3*rb, (int)nb, (int)rb, A, O, g_mgg_rng[b]);
-          else       k_sample_seg_f32<<<MG(nb),B,0,st>>>(yf, p->dO+3*rb, (int)nb, (int)rb, A, O, seedArg);
+          k_sample_seg_f32<<<MG(nb),B,0,st>>>(yf, p->dO+3*rb, (int)nb, (int)rb, A, O, seedArg, NULL);
         } else {
           k_mingru_asm<<<MG(nb*O),B,0,st>>>(p->dLg+rb*A, p->dVal+rb, p->dY+rb*O, (int)nb, A, O);
-          if(devRng) k_sample_seg_g<<<MG(nb),B,0,st>>>(p->dY+rb*O, p->dO+3*rb, (int)nb, (int)rb, A, O, g_mgg_rng[b]);
-          else       k_sample_seg<<<MG(nb),B,0,st>>>(p->dY+rb*O, p->dO+3*rb, (int)nb, (int)rb, A, O, seedArg);
+          k_sample_seg<<<MG(nb),B,0,st>>>(p->dY+rb*O, p->dO+3*rb, (int)nb, (int)rb, A, O, seedArg, NULL);
         }
       };
-      long gkey=((long)nb<<32)^((long)D<<20)^((long)H<<12)^((long)L<<8)^(long)A^((long)sf32<<40)^((long)bf<<41);
-      int wg=mg_wideg();
-      if(wg && g_mgg_key[b]!=gkey && g_mgg_ok[b]==1){                /* shape/tier changed → invalidate, recapture */
-        cudaGraphExecDestroy(g_mgg[b]); g_mgg_ok[b]=0; }
-      if(wg && g_mgg_ok[b]>=0){
-        if(!g_mgg_rng[b] && cudaMalloc((void**)&g_mgg_rng[b],sizeof(unsigned long long))!=cudaSuccess){ g_mgg_ok[b]=-1; gemmChain(0,seed); }
-        else {
-          k_set_u64<<<1,1,0,st>>>(g_mgg_rng[b], seed);               /* per-step rng into the device scalar */
-          if(g_mgg_ok[b]==1){ cudaGraphLaunch(g_mgg[b], st); }
-          else {                                                     /* capture once, then replay */
-            cudaGraph_t gr=NULL; cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
-            gemmChain(1, 0);
-            cudaError_t ce=cudaStreamEndCapture(st,&gr);
-            if(ce==cudaSuccess && gr && cudaGraphInstantiate(&g_mgg[b],gr,0)==cudaSuccess){
-              g_mgg_ok[b]=1; g_mgg_key[b]=gkey; cudaGraphDestroy(gr); cudaGraphLaunch(g_mgg[b], st); }
-            else { g_mgg_ok[b]=-1; if(gr) cudaGraphDestroy(gr); cudaGetLastError(); gemmChain(0, seed); }
-          }
-        }
-      } else gemmChain(0, seed);
+      gemmChain(seed);
     }
     if(p->dcOK && !fusedM) k_mg_cols_alv<<<MG(nb),B,0,st>>>(p->dO+3*rb, g_dcAct,g_dcLogp,g_dcVal0,g_dcValue, rb, nb, (long)s, T);
     /* device-direct mode: only the ACTIONS cross back (8KB) — logp/val live in the resident columns and
        their host copies have no reader (Lean skips the slices when colsReady). The fused-graph path
        already contains this D2H as a captured node. */
     if(!fgLaunched) cudaMemcpyAsync(p->hSamp+3*rb, p->dO+3*rb, 8*(size_t)(p->dcOK?1:3)*nb, cudaMemcpyDeviceToHost, st);
-    if(p->spin){
-      /* stream-ordered stamp AFTER the D2H, then spin on the pinned flag — replaces the contended
-         cudaStreamSynchronize driver call. Bounded: fall back to a real sync if never signalled. */
-      k_mg_stamp<<<1,1,0,st>>>(p->flagH+b*16,(int)(s+1));
-      RPT(1);                                                   /* launch+enqueue */
-      volatile int* fl=(volatile int*)(p->flagH+b*16); long spins=0;
-      while(*fl!=(int)(s+1)){
-        __builtin_ia32_pause();
-        if(((++spins)&0xFFFFF)==0 && spins>(1L<<28)){ cudaStreamSynchronize(st);
-          fprintf(stderr,"[puffer] spin-flag timeout (buf %d step %zu) — synced\n",b,s); break; }
-      }
-      RPT(2);                                                   /* spin-wait */
-    } else {
-      RPT(1);                                                   /* launch+enqueue */
-      cudaStreamSynchronize(st);                                /* wait for THIS buffer only (others run) */
-      RPT(2);                                                   /* sync */
-    }
+    RPT(1);                                                     /* launch+enqueue */
+    cudaStreamSynchronize(st);                                  /* wait for THIS buffer only (others run) */
+    RPT(2);                                                     /* sync */
     for(long i=0;i<nb;i++) p->actRM[rb+i]=p->hSamp[3*rb+i];      /* act → global row-major for step_range */
     RPT(3);                                                     /* act copy */
     mgsub_t* sub = (E>1)? mgsub_for(b,E) : NULL;
@@ -4043,8 +3694,6 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
     size_t hh, size_t policyH, lean_obj_arg obs0a, lean_obj_arg state0a,
     size_t N, size_t D, size_t H, size_t L, size_t A, size_t T, uint8_t wantLog, uint64_t rolloutRng, lean_obj_arg w){
   double wcall0=0; int wcprof=(getenv("PUFFER_ROLL_PROFILE")!=NULL); if(wcprof) wcall0=now_ms();
-  { static double warmMs=-1; if(warmMs<0){ const char* e=getenv("PUFFER_GPU_WARM_MS"); warmMs=e?atof(e):25.0; }
-    mg_warm_kick(warmMs); }
   #define WCSTAMP(var) double var=0; if(wcprof) var=now_ms();
 
   (void)w;
@@ -4150,21 +3799,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
        and small-N runs keep the legacy single-buffer path (different sampler tier) untouched. */
     int useBuf=((nbuf>1 || (nbuf==1 && getenv("PUFFER_MG_ROLL_BUFFERS")!=NULL)) && threaded && dMGTraj!=NULL);
     if(useBuf){
-      /* spin-flag completion: the fused kernel writes actions to PINNED actRM (zero-copy) and stamps a
-         pinned flag; workers spin instead of streamSync+D2H (2 fewer contended driver calls per step).
-         The counter memset MUST complete before any worker kernel increments it (different streams). */
-      int spin=0;
-      { const char* e=getenv("PUFFER_MG_SPIN"); int want=(e!=NULL&&e[0]=='1');   /* default OFF: measured net-negative here */
-        size_t shbM=mg_fused()? mg_fused_shbytes((int)D,(int)H,(int)L,(int)A) : 0;
-        if(want && shbM && mg_fused_optin(shbM)){
-          g_mgbp.flagH=(int*)mg_hb(6,64*MAXBUF_MG);
-          if(g_mgbp.flagH && mg_hb_pinned(6)){ spin=1; memset(g_mgbp.flagH,0,64*MAXBUF_MG); }
-        }
-      }
       double* actRM=(double*)malloc(8*N);
       if(!actRM) useBuf=0;
       else {
-        g_mgbp.spin=spin;
         mgbuf_init(nbuf);
         /* device-direct resident columns: allocate + init here so the workers scatter act/logp/val/rew/term
            straight into them (retires the Lean-side slice build + prep's 10.5MB pageable H2D). */
@@ -4376,7 +4013,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
       if(dMGTraj) k_scatter_mg_obs<<<GR(N*D),B>>>(dMGTraj,dObsF,0,(long)N,(long)s,(long)T,(long)D);   /* obs → device traj */
       mingru_fwd_dev(hbl,dP,dObsF,dStCur,dStNxt,dHb,dHn,dYb,dLg,dVal,(int)N,(int)D,(int)H,(int)L,(int)A,bf,0);
       k_mingru_asm<<<GR(N*O),B>>>(dLg,dVal,dY,(int)N,(int)A,(int)O);        /* [logits(A); value] per row */
-      k_sample<<<GR(N),B>>>(dY,dO,(int)N,(int)A,(int)O,(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G));
+      k_sample_seg<<<GR(N),B>>>(dY,dO,(int)N,0,(int)A,(int)O,(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G),NULL);
       cudaDeviceSynchronize();
       if(mgrprof){ MR_gpu+=now_ms()-mrt0; mrt0=now_ms(); }
       cudaMemcpy(hSamp,dO,8*3*N,cudaMemcpyDeviceToHost);
@@ -4750,7 +4387,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru_md(
     }
     mgbuf_init(nbuf);
     k_fill1<<<GR(NT),B>>>(g_dcRatio,NT);                              /* ratioBuf := 1 (prep semantics) */
-    g_mgbp.dcOK=1; g_mgbp.spin=0; g_mgbp.wideBf=0; g_mgbp.flagH=NULL; g_wbf.flag=NULL;
+    g_mgbp.dcOK=1; g_mgbp.wideBf=0; g_wbf.flag=NULL;
     g_mgbp.md=1; g_mgbp.K=(int)K; g_mgbp.dHs=dHs;
     g_mgbp.eh=eh; g_mgbp.obs0=obs0; g_mgbp.dP=dP; g_mgbp.dMGTraj=dMGTraj;
     g_mgbp.dObs=dObs; g_mgbp.dY=dY; g_mgbp.dO=dO; g_mgbp.dTerms=dTerms;
@@ -6014,9 +5651,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_muon_step_mlp_resident(
    trainer uses, plus the env-major column scatter kernels. All env-agnostic — the env itself is a C
    plugin (ocean/<name>/adapter.c) stepped on the host; only the policy runs here. */
 
-/* device MLP forward on a given stream: f32 weights + f32 obs → f32 logits. All work (GEMMs + bias
-   kernels) issued on `st`, so two halves on two streams overlap on the device (double-buffer path). */
-static void mlp_forward_dev_s(cublasHandle_t h, const float* dW1f, const float* db1f, const float* dW2f,
+/* device MLP forward: f32 weights + f32 obs → f32 logits. All work (GEMMs + bias kernels) issued on
+   `st`, so per-buffer rollout workers each drive their own stream; `st`=0 is the default stream. */
+static void mlp_forward_dev(cublasHandle_t h, const float* dW1f, const float* db1f, const float* dW2f,
     const float* db2f, const float* dXf, int N, int D, int H, int O, int bf,
     float* dPre, float* dH1, float* dOut, cudaStream_t st){
   int B=256;
@@ -6025,12 +5662,6 @@ static void mlp_forward_dev_s(cublasHandle_t h, const float* dW1f, const float* 
   k_relu_bias<<<ceildiv((long)N*H,B),B,0,st>>>(dH1,dPre,db1f,N,H);
   gemm32(h,CUBLAS_OP_T,CUBLAS_OP_N,O,N,H, dW2f,H, dH1,H, dPre,O, bf);     /* Outpre[N,O]=H1·W2ᵀ */
   k_add_bias<<<ceildiv((long)N*O,B),B,0,st>>>(dOut,dPre,db2f,N,O);
-}
-/* device MLP forward on the default stream (the single-buffer forward FFI + rollout path). */
-static void mlp_forward_dev(cublasHandle_t h, const float* dW1f, const float* db1f, const float* dW2f,
-    const float* db2f, const float* dXf, int N, int D, int H, int O, int bf,
-    float* dPre, float* dH1, float* dOut){
-  mlp_forward_dev_s(h,dW1f,db1f,dW2f,db2f,dXf,N,D,H,O,bf,dPre,dH1,dOut,(cudaStream_t)0);
 }
 
 /* device forward, host-in/host-out (the reference component for verify-rollout-gpu): params/obs f64 →
@@ -6052,7 +5683,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mlp_forward(lean_obj_arg pa, lean_
     k_f64_to_f32<<<ceildiv((long)H*D,B),B>>>(dW1f,dPar+oW1,(long)H*D); k_f64_to_f32<<<ceildiv((long)H,B),B>>>(db1f,dPar+ob1,(long)H);
     k_f64_to_f32<<<ceildiv((long)O*H,B),B>>>(dW2f,dPar+oW2,(long)O*H); k_f64_to_f32<<<ceildiv((long)O,B),B>>>(db2f,dPar+ob2,(long)O);
     k_f64_to_f32<<<ceildiv((long)N*D,B),B>>>(dXf,dObs,(long)N*D);
-    mlp_forward_dev(h,dW1f,db1f,dW2f,db2f,dXf,(int)N,(int)D,(int)H,(int)O,bf,dPre,dH1,dOut);
+    mlp_forward_dev(h,dW1f,db1f,dW2f,db2f,dXf,(int)N,(int)D,(int)H,(int)O,bf,dPre,dH1,dOut,0);
     k_f32_to_f64<<<ceildiv((long)N*O,B),B>>>(dOutF,dOut,(long)N*O);
     cudaDeviceSynchronize(); cudaMemcpy(out,dOutF,8*N*O,cudaMemcpyDeviceToHost);
   } else for(size_t i=0;i<N*O;i++) out[i]=0.0;
@@ -6068,7 +5699,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mlp_forward(lean_obj_arg pa, lean_
    f32 ONCE (resident across the horizon); each step does obs H2D → resident forward → device sample →
    sample D2H → CPU plugin env-step (`h->step`) → host column scatter in C. obs H2D (N·D) + actions D2H
    (3N) per step stay — the env is a host CPU plugin (irreducible). Bit-identical to the old loop: same
-   `mlp_forward_dev`, same `k_sample` with rng = rolloutRng + s·N·G, same env stepping.
+   `mlp_forward_dev`, same `k_sample_seg` with rng = rolloutRng + s·N·G, same env stepping.
    Returns [obsCol(NT·D); actCol(NT); logpCol(NT); valCol(NT); rewCol(NT); termCol(NT); finalObs(N·D)]
    (row = e·T+s), where finalObs threads the persistent env state to the next update. IO (mutates env). */
 static void* g_rb[16]; static size_t g_rbsz[16];
@@ -6115,27 +5746,6 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_policy_free(size_t hb, lean_obj_ar
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Two CUDA streams + cuBLAS handles + completion events for the double-buffer rollout (lazy, once). The
-   double-buffer splits the batch into two env-halves and pipelines them across two streams: while the GPU
-   runs half B's forward on stream B, the CPU env-steps half A (whose sample already landed), overlapping
-   GPU forward with CPU env-step. Needs pinned host buffers (async copies) — wired via hb_buf when enabled.
-
-   MEASURED: default OFF because it is a NET LOSS on this box (set PUFFER_ROLL_DBUF=1 to force it on). A
-   clean, non-portage-contaminated profile of the single-buffer rollout is GPU-BOUND, not env-bound
-   (breakout 2M: gpu 6040ms ≫ env+scatter 906ms; the old "env≈gpu" reading was a background portage
-   compile starving the env-step worker threads). Two reasons the overlap can't win here: (1) env-step is
-   only ~10% of the rollout, so there is little to hide; (2) the GPU is SHARED with a co-resident vLLM
-   server that saturates it, so the two streams cannot run concurrently — splitting the batch just doubles
-   the GPU wall-time (two half-batch passes) instead of overlapping. Interleaved A/B (breakout 2M):
-   single-buffer ~8.6s rollout / 113K SPS; double-buffer 14.0s pinned (18.9s pageable). Kept behind the
-   flag for a future re-test on a DEDICATED GPU (no vLLM), where two streams could actually overlap. */
-static cudaStream_t g_db_st[2]; static cublasHandle_t g_db_h[2]; static cudaEvent_t g_db_ev[2]; static int g_db_init=0;
-static void dbuf_init(void){
-  if(g_db_init) return;
-  for(int k=0;k<2;k++){ cudaStreamCreate(&g_db_st[k]); cublasCreate(&g_db_h[k]); cudaEventCreate(&g_db_ev[k]); }
-  g_db_init=1;
-}
-static int dbuf_enabled(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_ROLL_DBUF"); f=(e!=NULL && e[0]!='0'); } return f; }
 
 /* ---- Concurrent stream-buffers rollout (PufferLib's overlap design) --------------------------------
    The single-buffer rollout serializes GPU forward and CPU env-step (a sync between them). Split the N
@@ -6250,10 +5860,9 @@ static void* buf_worker(void* arg){
      the device scalar g_dRbase[b] (so it is capturable into a graph), else takes rng as an arg. */
   auto compute=[&](int devRng, unsigned long long rbaseArg){
     k_f64_to_f32<<<ceildiv(nb*D,B),B,0,st>>>(p->dXf+rb*D, p->dObs+rb*D, nb*D);
-    mlp_forward_dev_s(h,p->dW1f,p->db1f,p->dW2f,p->db2f,p->dXf+rb*D,(int)nb,(int)D,H,O,bf,
+    mlp_forward_dev(h,p->dW1f,p->db1f,p->dW2f,p->db2f,p->dXf+rb*D,(int)nb,(int)D,H,O,bf,
                       p->dPre+rb*maxHO,p->dH1+rb*H,p->dOut+rb*O, st);
-    if(devRng) k_sample_seg_g_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, p->dO+3*rb, (int)nb, (int)rb, A, O, g_dRbase[b]);
-    else       k_sample_seg_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, p->dO+3*rb, (int)nb, (int)rb, A, O, rbaseArg);
+    k_sample_seg_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, p->dO+3*rb, (int)nb, (int)rb, A, O, rbaseArg, devRng? g_dRbase[b]:NULL);
   };
   int prof=(b==0)&&(getenv("PUFFER_ROLL_PROFILE")!=NULL);   /* buffer 0's per-step critical-path breakdown */
   static double BR_gpu=0,BR_env=0,BR_scat=0; double bt0=0;
@@ -6315,11 +5924,10 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout(
      cudaMemcpyAsync to overlap the two streams. The default single-buffer path is ~10% FASTER with plain
      pageable malloc on this box (measured, interleaved A/B), so pin only on demand: persistent pinned
      cache (allocated once) when dbuf is on, plain malloc (freed below) otherwise. */
-  int wantPin = dbuf_enabled() || roll_buffers()>1;    /* pinned host staging for async overlap */
+  int wantPin = roll_buffers()>1;                     /* pinned host staging for async overlap */
   double *hSamp,*hA,*hB,*hRT;
   if(wantPin){ hSamp=(double*)hb_buf(0,8*3*N); hA=(double*)hb_buf(1,8*N*D); hB=(double*)hb_buf(2,8*N*D); hRT=(double*)hb_buf(3,8*2*N); }
   else       { hSamp=(double*)malloc(8*3*N);   hA=(double*)malloc(8*N*D);   hB=(double*)malloc(8*N*D);   hRT=(double*)malloc(8*2*N);   }
-  double *actRMf=NULL;                                              /* double-buffer only: global row-major actions */
   int ok=(N>0 && h!=NULL && eh && dPar&&dObs&&dY&&dO&&dW1f&&db1f&&dW2f&&db2f&&dXf&&dPre&&dH1&&dOut&&hSamp&&hA&&hB&&hRT);
   if(ok){
     cublasSetStream(h,0);
@@ -6362,8 +5970,6 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout(
       for(size_t i=0;i<N*D;i++) finalObs[i]=fin[i];
       free(bufActRM);
     } else {
-    int useDbuf = dbuf_enabled() && threaded && eh->N>=2;           /* double-buffer needs ≥2 envs to split */
-    if(useDbuf){ dbuf_init(); actRMf=(double*)malloc(8*N); if(!actRMf) useDbuf=0; cudaDeviceSynchronize(); } /* weights f32-converted before the streams read them */
     if(threaded && !g_rp_init){
       g_rp.nthreads=rp_threads(); g_rp.alive=1;
       pthread_barrier_init(&g_rp.bar,NULL,g_rp.nthreads+1);
@@ -6377,40 +5983,14 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout(
     }
     static int rprof=-1; if(rprof<0) rprof=(getenv("PUFFER_ROLL_PROFILE")!=NULL);  /* phase attribution */
     static double R_h2d=0,R_gpu=0,R_d2h=0,R_env=0; double rt0=0;
-    int EA=eh->N/2; long RA=(long)EA*nAg;                           /* double-buffer env/row split */
-    int Elo[2]={0,EA}, Enk[2]={EA, eh->N-EA}; long Rlo[2]={0,RA}, Rn[2]={RA,(long)N-RA};
     const double* cur=obs0; double* nxt=hA;                         /* ping-pong obs; obs0 read-only */
     for(size_t s=0;s<T;s++){
-     if(useDbuf){
-      /* Two env-halves pipelined on two streams: queue both halves' forward+sample, then env-step half k
-         as soon as ITS sample lands — half 0's env-step (on the worker pool) overlaps half 1's GPU forward. */
-      unsigned long long rbase=(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G);
-      for(int k=0;k<2;k++){                                         /* queue both halves on their own stream */
-        long ro=Rlo[k], nk=Rn[k]; cudaStream_t st=g_db_st[k]; cublasHandle_t bh=g_db_h[k];
-        cudaMemcpyAsync(dObs+ro*D, cur+ro*D, 8*(size_t)nk*D, cudaMemcpyHostToDevice, st);
-        k_f64_to_f32<<<ceildiv(nk*(long)D,B),B,0,st>>>(dXf+ro*D, dObs+ro*D, nk*(long)D);
-        mlp_forward_dev_s(bh,dW1f,db1f,dW2f,db2f,dXf+ro*D,(int)nk,(int)D,(int)H,(int)O,bf,
-                          dPre+ro*(long)(H>O?H:O),dH1+ro*(long)H,dOut+ro*(long)O, st);
-        k_f32_to_f64<<<ceildiv(nk*(long)O,B),B,0,st>>>(dY+ro*O, dOut+ro*O, nk*(long)O);
-        k_sample_seg<<<ceildiv(nk,B),B,0,st>>>(dY+ro*O, dO+3*ro, (int)nk, (int)ro, (int)A, (int)O, rbase);
-        cudaMemcpyAsync(hSamp+3*ro, dO+3*ro, 8*3*(size_t)nk, cudaMemcpyDeviceToHost, st);   /* compact [act;logp;val] */
-        cudaEventRecord(g_db_ev[k], st);
-      }
-      for(int k=0;k<2;k++){                                         /* half k: env-step+scatter once its sample lands */
-        cudaEventSynchronize(g_db_ev[k]);
-        for(long e=Rlo[k]; e<Rlo[k]+Rn[k]; e++) actRMf[e]=hSamp[3*Rlo[k] + (e-Rlo[k])];    /* actions → global row-major */
-        g_rp.s=s; g_rp.cur=cur; g_rp.nxt=nxt; g_rp.hSamp=hSamp+3*Rlo[k]; g_rp.actRM=actRMf; g_rp.hRT=hRT;
-        g_rp.envLo=Elo[k]; g_rp.envHi=Elo[k]+Enk[k]; g_rp.rowBase=Rlo[k]; g_rp.Nstride=Rn[k];
-        pthread_barrier_wait(&g_rp.bar);                            /* release workers: env-step + scatter */
-        pthread_barrier_wait(&g_rp.bar);                            /* wait until this half's partitions done */
-      }
-     } else {
       if(rprof) rt0=now_ms();
       cudaMemcpy(dObs,cur,8*N*D,cudaMemcpyHostToDevice);
       if(rprof){ R_h2d+=now_ms()-rt0; rt0=now_ms(); }
       k_f64_to_f32<<<ceildiv((long)N*D,B),B>>>(dXf,dObs,(long)N*D);
-      mlp_forward_dev(h,dW1f,db1f,dW2f,db2f,dXf,(int)N,(int)D,(int)H,(int)O,bf,dPre,dH1,dOut);
-      k_sample_f32<<<ceildiv((long)N,B),B>>>(dOut,dO,(int)N,(int)A,(int)O,(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G));   /* f32 sampler reads the f32 logits directly (no f64 upcast) */
+      mlp_forward_dev(h,dW1f,db1f,dW2f,db2f,dXf,(int)N,(int)D,(int)H,(int)O,bf,dPre,dH1,dOut,0);
+      k_sample_seg_f32<<<ceildiv((long)N,B),B>>>(dOut,dO,(int)N,0,(int)A,(int)O,(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G),NULL);
       cudaDeviceSynchronize();
       if(rprof){ R_gpu+=now_ms()-rt0; rt0=now_ms(); }
       cudaMemcpy(hSamp,dO,8*3*N,cudaMemcpyDeviceToHost);             /* [acts(N); logps(N); vals(N)] */
@@ -6427,15 +6007,13 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout(
           rewCol[row]=hRT[e]; termCol[row]=hRT[N+e]; }
       }
       if(rprof) R_env+=now_ms()-rt0;
-     }
-     cur=nxt; nxt=(nxt==hA)?hB:hA;                                  /* advance (no aliasing) */
+      cur=nxt; nxt=(nxt==hA)?hB:hA;                                 /* advance (no aliasing) */
     }
     if(rprof) fprintf(stderr,"[roll] h2d=%.0f gpu=%.0f d2h=%.0f env+scatter=%.0f ms (cumulative)\n",R_h2d,R_gpu,R_d2h,R_env);
     for(size_t i=0;i<N*D;i++) finalObs[i]=cur[i];                   /* persistent obs for the next update */
     }
   } else for(long i=0;i<cols;i++) out[i]=0.0;
   if(!wantPin){ free(hSamp); free(hA); free(hB); free(hRT); }     /* pinned buffers are the persistent cache — not freed here */
-  free(actRMf);
   lean_dec(obs0a);
   return lean_io_result_mk_ok(Oo);
 }
@@ -6471,15 +6049,13 @@ static void* buf_worker_wide(void* arg){
   int useGraph=roll_graph();
   auto compute=[&](int devRng, unsigned long long rbaseArg){
     k_f64_to_f32<<<ceildiv(nb*D,B),B,0,st>>>(p->dXf+rb*D, p->dObs+rb*D, nb*D);
-    mlp_forward_dev_s(h,p->dW1f,p->db1f,p->dW2f,p->db2f,p->dXf+rb*D,(int)nb,(int)D,H,O,bf,
+    mlp_forward_dev(h,p->dW1f,p->db1f,p->dW2f,p->db2f,p->dXf+rb*D,(int)nb,(int)D,H,O,bf,
                       p->dPre+rb*maxHO,p->dH1+rb*H,p->dOut+rb*O, st);
     double* outp=p->dO+(long)(W+2)*rb;
     if(mode==1){
-      if(devRng) k_sample_md_seg_g_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, outp, (int)nb, (int)rb, W, p->dHs, O, g_dRbase[b]);
-      else       k_sample_md_seg_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, outp, (int)nb, (int)rb, W, p->dHs, O, rbaseArg);
+      k_sample_md_seg_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, outp, (int)nb, (int)rb, W, p->dHs, O, rbaseArg, devRng? g_dRbase[b]:NULL);
     } else {
-      if(devRng) k_sample_cont_seg_g_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, outp, (int)nb, (int)rb, W, O, g_dRbase[b]);
-      else       k_sample_cont_seg_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, outp, (int)nb, (int)rb, W, O, rbaseArg);
+      k_sample_cont_seg_f32<<<ceildiv(nb,B),B,0,st>>>(p->dOut+rb*O, outp, (int)nb, (int)rb, W, O, rbaseArg, devRng? g_dRbase[b]:NULL);
     }
   };
   int prof=(b==0)&&(getenv("PUFFER_ROLL_PROFILE")!=NULL);   /* buffer 0's per-step critical-path breakdown */
@@ -6639,7 +6215,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_multi(
     for(size_t s=0;s<T;s++){
       cudaMemcpy(dObs,cur,8*N*D,cudaMemcpyHostToDevice);
       k_f64_to_f32<<<ceildiv((long)N*D,B),B>>>(dXf,dObs,(long)N*D);
-      mlp_forward_dev(h,dW1f,db1f,dW2f,db2f,dXf,(int)N,(int)D,(int)H,(int)O,bf,dPre,dH1,dOut);
+      mlp_forward_dev(h,dW1f,db1f,dW2f,db2f,dXf,(int)N,(int)D,(int)H,(int)O,bf,dPre,dH1,dOut,0);
       k_f32_to_f64<<<ceildiv((long)N*O,B),B>>>(dY,dOut,(long)N*O);   /* logits stay on device */
       unsigned long long rs=(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G);
       if(mode==1) k_sample_md<<<ceildiv((long)N,B),B>>>(dY,dO,(int)N,W,dHs,(int)O,rs);
@@ -6773,8 +6349,6 @@ __device__ double d_sincos_core(int isCos, double y){
     return (branch==0) ? d_polySin(xs,x2) : d_polyCos(x2,ent);
   } else return d_r32(isCos ? cos(y) : sin(y));
 }
-__device__ __forceinline__ double d_sinf(double y){ return d_sincos_core(0,y); }
-__device__ __forceinline__ double d_cosf(double y){ return d_sincos_core(1,y); }
 __global__ void k_sincos(const double* ang, double* out, int N, int isCos){
   int n=blockIdx.x*blockDim.x+threadIdx.x; if(n>=N) return; out[n]=d_sincos_core(isCos, ang[n]);
 }
@@ -7302,7 +6876,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_lstm(
       k_lstm_gate_fwd<double><<<GD((long)N*H),B>>>(dGin,dGrec,dbih, dHst,dCst, dII,dFF,dGG,dOO,dTC,dHT,dHP,dCP,(int)N,(int)H);
       lstm_gemm(hbl,CUBLAS_OP_N,CUBLAS_OP_T,(int)N,(int)O,(int)H, dHst,(int)H, dWo,(int)H, 0.0, dY,(int)O);   /* logits from new h */
       k_lstm_add_bias<double><<<GD((long)N*O),B>>>(dY,dbo,(long)N,(int)O);
-      k_sample<<<GD((long)N),B>>>(dY,dO,(int)N,(int)A,(int)O,(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G));
+      k_sample_seg<<<GD((long)N),B>>>(dY,dO,(int)N,0,(int)A,(int)O,(unsigned long long)(rolloutRng+(uint64_t)(s*N)*G),NULL);
       cudaDeviceSynchronize();
       cudaMemcpy(hSamp,dO,8*3*(size_t)N,cudaMemcpyDeviceToHost);
       g_lrp.s=s; g_lrp.cur=cur; g_lrp.nxt=nxt; g_lrp.hSamp=hSamp; g_lrp.actRM=hSamp; g_lrp.hRT=hRT;
