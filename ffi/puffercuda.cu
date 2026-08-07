@@ -2879,13 +2879,13 @@ static int rp_threads(void){                                       /* PUFFER_ROL
    same in-place state, same reset); only the per-buffer GEMMs are smaller (the tradeoff to weigh vs the
    overlap — cf. the MLP double-buffer which was a net loss). Obs stays device-resident (each buffer scatters
    its slice into g_dMGObsTraj via k_scatter_obs_traj). */
-#define MAXBUF_MG 16
+#define MAXBUF 16   /* buffer cap: rollout stream-buffers AND worker-pool slots */
 /* PUFFER_MG_ROLL_BUFFERS overrides; else default 4 when N≥512 (measured sweet spot: +13–26% at 1024–4096
    envs), 1 below that (at N≤128, 4 buffers over-split the per-step GEMMs and it's a ~20% LOSS). */
 static int mg_roll_buffers(long N){ static int f=-2;
   if(f==-2){ const char* e=getenv("PUFFER_MG_ROLL_BUFFERS"); int n=0; int set=(e!=NULL);
     if(e){ while(*e>='0'&&*e<='9'){ n=n*10+(*e-'0'); e++; } }
-    if(set){ if(n<1) n=1; if(n>MAXBUF_MG) n=MAXBUF_MG; f=n; } else f=-1; }        /* -1 = adaptive default */
+    if(set){ if(n<1) n=1; if(n>MAXBUF) n=MAXBUF; f=n; } else f=-1; }        /* -1 = adaptive default */
   if(f>=0) return f;
   /* adaptive default: the fused-kernel rollout made the GPU share cheap, so the per-buffer cycle is
      dominated by env-CPU + stream-sync — BOTH scale down with buffer count (each buffer = one worker
@@ -2929,41 +2929,41 @@ static void mgbuf_init(int nbuf){
 static int mg_sampf32_host(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_MG_SAMPF32"); f=(e==NULL||e[0]!='0')?1:0; } return f; }
 static void* mg_buf_worker(void* arg);
 /* M4a: PERSISTENT buffer-worker threads (mirrors the proven g_rp barrier pattern). Always sized to
-   MAXBUF_MG (16) — nbuf varies call-to-call (adaptive on N), but the barrier's party count must be
+   MAXBUF (16) — nbuf varies call-to-call (adaptive on N), but the barrier's party count must be
    fixed once threads exist, so EVERY created thread is released each call and self-gates on b<nbuf
    (indices ≥nbuf sit out via mg_buf_worker's own nb<=0 early-return, reached with rowN[b] left at 0
    for those slots — see the caller). Kills the pthread_create+join pair (~10-30us × nbuf) every
    update; zero data-flow change, so bit-identity is structural (same mg_buf_worker body, same call). */
-static pthread_t g_mgbufw_th[MAXBUF_MG]; static pthread_barrier_t g_mgbufw_bar;
-static int g_mgbufw_n=0, g_mgbufw_alive=0;
-static void* mgbufw_thread(void* arg){
-  long b=(long)arg;
-  for(;;){ pthread_barrier_wait(&g_mgbufw_bar); if(!g_mgbufw_alive) return NULL;
-    mg_buf_worker((void*)b); pthread_barrier_wait(&g_mgbufw_bar); }
+/* One persistent buffer-worker pool, used by all three rollout drivers (MinGRU, MLP, wide MD/Cont) —
+   they had three byte-identical copies of this differing only in which worker they call. Every pool is
+   sized to MAXBUF because nbuf varies call-to-call but a barrier's party count is fixed once threads
+   exist; slots past nbuf self-gate via their worker's own nb<=0 early-return (the driver leaves
+   rowN[b]=0 for them). The thread arg packs pool index and slot so no per-thread arg array is needed. */
+typedef struct { pthread_t th[MAXBUF]; pthread_barrier_t bar; void* (*fn)(void*); int n, alive, fail; } wpool_t;
+static wpool_t g_wpool[3];   /* 0 = MinGRU, 1 = MLP, 2 = wide MD/Cont */
+static void* wpool_thread(void* arg){
+  long v=(long)arg; wpool_t* p=&g_wpool[v/MAXBUF]; long b=v%MAXBUF;
+  for(;;){ pthread_barrier_wait(&p->bar); if(!p->alive) return NULL;
+    p->fn((void*)b); pthread_barrier_wait(&p->bar); }
 }
-static int mgbufw_init(void){
-  static int fail=0; if(fail) return 0;
-  if(g_mgbufw_n==MAXBUF_MG) return 1;
-  if(g_mgbufw_n!=0) return 0;   /* defensive: g_mgbufw_n only ever transitions 0→MAXBUF_MG (see below),
-                                   so this is unreachable in practice — kept as a guard regardless */
-  if(pthread_barrier_init(&g_mgbufw_bar,NULL,MAXBUF_MG+1)!=0){ fail=1; return 0; }
-  g_mgbufw_alive=1;
-  for(long b=0;b<MAXBUF_MG;b++){
-    if(pthread_create(&g_mgbufw_th[b],NULL,mgbufw_thread,(void*)b)!=0){
-      /* REVIEW-CAUGHT DEADLOCK (fixed): the original recovery path called ONE more barrier_wait from
-         here to "wake" the b already-started threads — but the barrier needs MAXBUF_MG+1 TOTAL
-         arrivals to release ANYONE, and at most b+1 (<MAXBUF_MG+1, always) can ever arrive once the
-         remaining creates have failed. That call — and every already-started thread's first wait —
-         would block forever: the calling (rollout) thread hangs inside mgbufw_init, never reaching
-         the fallback. Fix: do NOT touch the barrier again. The b already-started threads are
-         abandoned, parked forever in their first wait — a harmless leak (this file's other
-         persistent pools — g_rp, the muon pool, the bs side-stream pool — also have no teardown
-         path; parking-forever-on-failure is consistent with, not worse than, standing practice).
-         Joining or destroying here would itself block/UB on threads stuck in the barrier. */
-      g_mgbufw_alive=0; fail=1; return 0;
+static int wpool_init(int idx, void* (*fn)(void*)){
+  wpool_t* p=&g_wpool[idx];
+  if(p->fail) return 0;
+  if(p->n==MAXBUF) return 1;
+  if(p->n!=0) return 0;
+  p->fn=fn;
+  if(pthread_barrier_init(&p->bar,NULL,MAXBUF+1)!=0){ p->fail=1; return 0; }
+  p->alive=1;
+  for(long b=0;b<MAXBUF;b++){
+    if(pthread_create(&p->th[b],NULL,wpool_thread,(void*)(idx*(long)MAXBUF+b))!=0){
+      /* DEAD END: do NOT barrier_wait here to "wake" the b already-started threads. The barrier
+         needs MAXBUF+1 arrivals and at most b+1 can ever come once the remaining creates fail, so
+         that call blocks forever inside the rollout thread. Abandon them parked in their first wait
+         — every other persistent pool here (g_rp, muon, bs) also has no teardown path. */
+      p->alive=0; p->fail=1; return 0;
     }
   }
-  g_mgbufw_n=MAXBUF_MG; return 1;
+  p->n=MAXBUF; return 1;
 }
 /* ---- M1: per-buffer env sub-pool (nested inside mg_buf_worker) ---------------------------------
    Decouples env-step FAN-OUT from GPU forward WIDTH. Historically nbuf served both roles: more
@@ -2987,7 +2987,7 @@ typedef struct {
   size_t s; long nb; int elo, ehi;
   int nthreads, alive, E; pthread_barrier_t bar;
 } mgsub_t;
-static mgsub_t g_mgsub[MAXBUF_MG]; static pthread_t g_mgsub_th[MAXBUF_MG][256];
+static mgsub_t g_mgsub[MAXBUF]; static pthread_t g_mgsub_th[MAXBUF][256];
 static void mgsub_run(mgsub_t* q, int tid){
   int nt=q->nthreads, span=q->ehi-q->elo;
   int eLo=q->elo+(int)((long)tid*span/nt), eHi=q->elo+(int)((long)(tid+1)*span/nt);
@@ -3009,7 +3009,7 @@ static void mgsub_run(mgsub_t* q, int tid){
   }
 }
 typedef struct { mgsub_t* q; int tid; } mgsub_arg_t;
-static mgsub_arg_t g_mgsub_arg[MAXBUF_MG][256];
+static mgsub_arg_t g_mgsub_arg[MAXBUF][256];
 static void* mgsub_worker2(void* arg){
   mgsub_arg_t* a=(mgsub_arg_t*)arg; mgsub_t* q=a->q; int tid=a->tid;
   for(;;){ pthread_barrier_wait(&q->bar); if(!q->alive) return NULL; mgsub_run(q,tid); pthread_barrier_wait(&q->bar); }
@@ -3596,9 +3596,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
           ZERO-COPY and the envs read directly (no D2H node, no host repack loop) */
         { double* ap=(double*)mg_hb(7,8*(size_t)N); if(ap && mg_hb_pinned(7)) g_mgbp.actPin=ap; }
         g_wbf.flag=NULL;
-        { volatile unsigned* fp=(volatile unsigned*)mg_hb(11,64*MAXBUF_MG);
+        { volatile unsigned* fp=(volatile unsigned*)mg_hb(11,64*MAXBUF);
           if(fp && mg_hb_pinned(11)){ g_wbf.flag=fp;
-            for(int b2=0;b2<MAXBUF_MG;b2++) fp[16*b2]=0; } }   /* stamps run 1..T each update (value
+            for(int b2=0;b2<MAXBUF;b2++) fp[16*b2]=0; } }   /* stamps run 1..T each update (value
           baked per graph); zeroed here so update boundaries can never alias */
         { const char* e=getenv("PUFFER_MG_F32OBS");   /* gate: PUFFER_MG_F32OBS=0 forces the f64 obs path */
           g_mgbp.f32obs=(eh->step_range_f32!=NULL && g_mgbp.hObsF32 && g_mgbp.hObsF32B && !(e&&e[0]=='0')); }
@@ -3730,7 +3730,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
           g_mgbp.envLo[b]=elo; g_mgbp.envHi[b]=ehi; g_mgbp.rowBase[b]=(int)((long)elo*nAg); g_mgbp.rowN[b]=(int)((long)(ehi-elo)*nAg); }
         {
         memset(g_mgbp.prof,0,sizeof(g_mgbp.prof));
-        for(int b=nbuf;b<MAXBUF_MG;b++) g_mgbp.rowN[b]=0;   /* idle slots: mg_buf_worker's nb<=0 early-return */
+        for(int b=nbuf;b<MAXBUF;b++) g_mgbp.rowN[b]=0;   /* idle slots: mg_buf_worker's nb<=0 early-return */
         /* PRE-CAPTURE the wide graph table (fresh table only): captures record API-only (no GPU
            execution), so all T*nbuf graphs cost ~14ms ONCE here instead of stalling update 0 by
            50-64ms (measured via nsys inter-launch gap analysis). Uses the SAME wbf_issue_chain the
@@ -3753,11 +3753,11 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
           }
         }
         WCSTAMP(wc_setup)
-        if(mgbufw_init()){
-          pthread_barrier_wait(&g_mgbufw_bar);               /* release all MAXBUF_MG workers */
-          pthread_barrier_wait(&g_mgbufw_bar);                /* join */
+        if(wpool_init(0,mg_buf_worker)){
+          pthread_barrier_wait(&g_wpool[0].bar);               /* release all MAXBUF workers */
+          pthread_barrier_wait(&g_wpool[0].bar);                /* join */
         } else {
-          pthread_t bth[MAXBUF_MG];                           /* pool init failed once — permanent fallback */
+          pthread_t bth[MAXBUF];                           /* pool init failed once — permanent fallback */
           for(int b=0;b<nbuf;b++) pthread_create(&bth[b],NULL,mg_buf_worker,(void*)(long)b);
           for(int b=0;b<nbuf;b++) pthread_join(bth[b],NULL);
         }
@@ -4196,7 +4196,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru_md(
     { int nenv=eh->N;
       for(int b=0;b<nbuf;b++){ int elo=(int)((long)b*nenv/nbuf), ehi=(int)((long)(b+1)*nenv/nbuf);
         g_mgbp.envLo[b]=elo; g_mgbp.envHi[b]=ehi; g_mgbp.rowBase[b]=(int)((long)elo*nAg); g_mgbp.rowN[b]=(int)((long)(ehi-elo)*nAg); }
-      for(int b=nbuf;b<MAXBUF_MG;b++) g_mgbp.rowN[b]=0; }              /* idle slots: nb<=0 early-return */
+      for(int b=nbuf;b<MAXBUF;b++) g_mgbp.rowN[b]=0; }              /* idle slots: nb<=0 early-return */
     /* per-(t,buf) fused-graph table + the per-update rng device scalar. Keyed on shapes (INCLUDING K and
        W, so a single-discrete table can never be replayed here) and on every pointer the captured
        launches bake — a cache realloc silently invalidates captured graphs. PUFFER_MG_FGRAPH=0 disables. */
@@ -4235,11 +4235,11 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru_md(
         free(g_fgg); free(g_fgg_ok); g_fgg=NULL; g_fgg_ok=NULL; g_fgg_cap=0; }
     }
     memset(g_mgbp.prof,0,sizeof(g_mgbp.prof));
-    if(mgbufw_init()){
-      pthread_barrier_wait(&g_mgbufw_bar);                            /* release all MAXBUF_MG workers */
-      pthread_barrier_wait(&g_mgbufw_bar);                            /* join */
+    if(wpool_init(0,mg_buf_worker)){
+      pthread_barrier_wait(&g_wpool[0].bar);                            /* release all MAXBUF workers */
+      pthread_barrier_wait(&g_wpool[0].bar);                            /* join */
     } else {
-      pthread_t bth[MAXBUF_MG];                                       /* pool init failed once — permanent fallback */
+      pthread_t bth[MAXBUF];                                       /* pool init failed once — permanent fallback */
       for(int b=0;b<nbuf;b++) pthread_create(&bth[b],NULL,mg_buf_worker,(void*)(long)b);
       for(int b=0;b<nbuf;b++) pthread_join(bth[b],NULL);
     }
@@ -5525,7 +5525,6 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_policy_free(size_t hb, lean_obj_ar
    uses the GLOBAL row index (k_sample_seg), so the per-agent rng matches the single-buffer path (the bf16
    forward's tiling differs by batch, so logits differ within bf16 tolerance — a numerics change, not a
    bug, like our other bf16 paths). Gated by PUFFER_ROLL_BUFFERS (default 1 = single-buffer). */
-#define MAXBUF 16
 static cudaStream_t g_bufst[MAXBUF]; static cublasHandle_t g_bufh[MAXBUF]; static int g_buf_ready=0;
 /* Per-buffer CUDA graph of the per-timestep forward+sample compute (capture once, replay each step → no
    per-kernel launch overhead, PufferLib's last rollout trick). The per-step rng is fed via a device scalar
@@ -5563,26 +5562,6 @@ static void* buf_worker(void* arg);
    to wake them: an earlier version of this exact pattern deadlocked doing that (adversarially caught
    for the MinGRU twin) — the barrier needs MAXBUF+1 total arrivals and at most b+1 can ever come once
    the remaining creates fail, so any wake attempt blocks forever instead of falling back. */
-static pthread_t g_bufw_th[MAXBUF]; static pthread_barrier_t g_bufw_bar;
-static int g_bufw_n=0, g_bufw_alive=0;
-static void* bufw_thread(void* arg){
-  long b=(long)arg;
-  for(;;){ pthread_barrier_wait(&g_bufw_bar); if(!g_bufw_alive) return NULL;
-    buf_worker((void*)b); pthread_barrier_wait(&g_bufw_bar); }
-}
-static int bufw_init(void){
-  static int fail=0; if(fail) return 0;
-  if(g_bufw_n==MAXBUF) return 1;
-  if(g_bufw_n!=0) return 0;
-  if(pthread_barrier_init(&g_bufw_bar,NULL,MAXBUF+1)!=0){ fail=1; return 0; }
-  g_bufw_alive=1;
-  for(long b=0;b<MAXBUF;b++){
-    if(pthread_create(&g_bufw_th[b],NULL,bufw_thread,(void*)b)!=0){
-      g_bufw_alive=0; fail=1; return 0;   /* abandon — see comment above; do NOT touch the barrier again */
-    }
-  }
-  g_bufw_n=MAXBUF; return 1;
-}
 static void buf_init(int nbuf){
   if(g_buf_ready>=nbuf) return;
   for(int b=g_buf_ready;b<nbuf;b++){ cudaStreamCreate(&g_bufst[b]); cublasCreate(&g_bufh[b]);
@@ -5726,9 +5705,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout(
       for(int b=0;b<nbuf;b++){ int elo=(int)((long)b*totalEnv/nbuf), ehi=(int)((long)(b+1)*totalEnv/nbuf);
         g_bp.envLo[b]=elo; g_bp.envHi[b]=ehi; g_bp.rowBase[b]=(int)((long)elo*nAg); g_bp.rowN[b]=(int)((long)(ehi-elo)*nAg); }
       for(int b=nbuf;b<MAXBUF;b++) g_bp.rowN[b]=0;   /* idle slots: buf_worker's nb<=0 early-return */
-      if(bufw_init()){
-        pthread_barrier_wait(&g_bufw_bar);            /* release all MAXBUF workers */
-        pthread_barrier_wait(&g_bufw_bar);             /* join */
+      if(wpool_init(1,buf_worker)){
+        pthread_barrier_wait(&g_wpool[1].bar);            /* release all MAXBUF workers */
+        pthread_barrier_wait(&g_wpool[1].bar);             /* join */
       } else {
         pthread_t bth[MAXBUF];                         /* pool init failed once — permanent fallback */
         for(int b=0;b<nbuf;b++) pthread_create(&bth[b],NULL,buf_worker,(void*)(long)b);
@@ -5865,26 +5844,6 @@ static void* buf_worker_wide(void* arg){
   if(prof) fprintf(stderr,"[bufW0] gpu(h2d+fwd+sample+sync)=%.0f  env-step=%.0f  scatter=%.0f  ms (cumulative, 1 buffer)\n",WR_gpu,WR_env,WR_scat);
   return NULL;
 }
-static pthread_t g_bufw_wide_th[MAXBUF]; static pthread_barrier_t g_bufw_wide_bar;
-static int g_bufw_wide_n=0, g_bufw_wide_alive=0;
-static void* bufw_wide_thread(void* arg){
-  long b=(long)arg;
-  for(;;){ pthread_barrier_wait(&g_bufw_wide_bar); if(!g_bufw_wide_alive) return NULL;
-    buf_worker_wide((void*)b); pthread_barrier_wait(&g_bufw_wide_bar); }
-}
-static int bufw_wide_init(void){
-  static int fail=0; if(fail) return 0;
-  if(g_bufw_wide_n==MAXBUF) return 1;
-  if(g_bufw_wide_n!=0) return 0;
-  if(pthread_barrier_init(&g_bufw_wide_bar,NULL,MAXBUF+1)!=0){ fail=1; return 0; }
-  g_bufw_wide_alive=1;
-  for(long b=0;b<MAXBUF;b++){
-    if(pthread_create(&g_bufw_wide_th[b],NULL,bufw_wide_thread,(void*)b)!=0){
-      g_bufw_wide_alive=0; fail=1; return 0;   /* abandon, do NOT touch the barrier again — see bufw_init's comment */
-    }
-  }
-  g_bufw_wide_n=MAXBUF; return 1;
-}
 
 /* Native per-update rollout driver for the MULTI-DISCRETE (mode 1) and CONTINUOUS/Gaussian (mode 2)
    plugin trainers — the W-wide-action twin of lean_cuda_plugin_rollout. Same resident-weights /
@@ -5956,9 +5915,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_multi(
       for(int b=0;b<nbuf;b++){ int elo=(int)((long)b*totalEnv/nbuf), ehi=(int)((long)(b+1)*totalEnv/nbuf);
         g_bpw.envLo[b]=elo; g_bpw.envHi[b]=ehi; g_bpw.rowBase[b]=(int)((long)elo*nAg); g_bpw.rowN[b]=(int)((long)(ehi-elo)*nAg); }
       for(int b=nbuf;b<MAXBUF;b++) g_bpw.rowN[b]=0;                 /* idle slots: buf_worker_wide's nb<=0 early-return */
-      if(bufw_wide_init()){
-        pthread_barrier_wait(&g_bufw_wide_bar);                     /* release all MAXBUF workers */
-        pthread_barrier_wait(&g_bufw_wide_bar);                      /* join */
+      if(wpool_init(2,buf_worker_wide)){
+        pthread_barrier_wait(&g_wpool[2].bar);                     /* release all MAXBUF workers */
+        pthread_barrier_wait(&g_wpool[2].bar);                      /* join */
       } else {
         pthread_t bth[MAXBUF];                                      /* pool init failed once — permanent fallback */
         for(int b=0;b<nbuf;b++) pthread_create(&bth[b],NULL,buf_worker_wide,(void*)(long)b);
