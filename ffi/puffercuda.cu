@@ -402,8 +402,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mg_vtrace(
    probs=(w+1e-6)/(Σw+1e-6), deterministic chunked cumsum, splitmix64 draws (verbatim constants),
    lower_bound search, IS weights — writing segIdx/mbPrio into RESIDENT buffers the BPTT consumes with
    no H2D. TOLERANCE-class vs the host path (device exp/log differ from glibc at ulps ⇒ boundary draws
-   can pick a neighboring segment) — deterministic run-to-run; PUFFER_MG_DEVPRIO=0 restores host
-   sampling. The Σ|adv| D2H and the segIdx/mbPrio H2D both disappear. */
+   can pick a neighboring segment) — deterministic run-to-run; Lean falls back to host sampling when
+   the resident columns or scratch are unavailable. The Σ|adv| D2H and the segIdx/mbPrio H2D both disappear. */
 static int g_prio_fresh=0; static long g_prioN=0, g_prioB=0;
 static void* bg(int i, size_t bytes);            /* persistent device cache (defined with the BPTT) */
 static inline int ceildiv(long a, int b);
@@ -444,12 +444,11 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mg_vtrace_prio(
     size_t N, size_t T, double gamma, double lam, double rhoClip, double cClip,
     size_t mbSegs, double prioAlpha, double annealBeta, uint64_t rng, lean_obj_arg w){
   (void)w;
-  static int gate=-1; if(gate<0){ const char* e=getenv("PUFFER_MG_DEVPRIO"); gate=(e==NULL||e[0]!='0'); }
   g_prio_fresh=0;
   double *dPw=(double*)bg(71,8*(size_t)N), *dPp=(double*)bg(72,8*(size_t)N), *dCum=(double*)bg(73,8*(size_t)N);
   double *dCt=(double*)bg(74,8*(PRIO_C+1)), *dSegR=(double*)bg(75,8*mbSegs), *dMpR=(double*)bg(76,8*mbSegs);
   double *dS=(double*)bg(77,8);
-  int ok=(gate && g_dc_valid && g_dcN==(long)N && g_dcT==(long)T && dPw&&dPp&&dCum&&dCt&&dSegR&&dMpR&&dS);
+  int ok=(g_dc_valid && g_dcN==(long)N && g_dcT==(long)T && dPw&&dPp&&dCum&&dCt&&dSegR&&dMpR&&dS);
   if(ok){
     int block=128,grid=(int)((N+block-1)/block), Bk=256;
     k_vtrace_mingru<<<grid,block>>>(g_dcRew,g_dcValue,g_dcTerm,g_dcRatio,g_dcBoot,g_dcAdv,(int)N,(int)T,gamma,lam,rhoClip,cClip);
@@ -3054,20 +3053,11 @@ static unsigned long long g_fgg_key=0; static unsigned long long* g_fgrng=NULL;
    pf[(startPc+s)&1] is parity-stable because the chain stamp advances startPc by T per update and
    even T keeps it constant (gated on T%2==0). actPin: the sampler writes actions ZERO-COPY into a
    pinned flat array the envs read directly -- no D2H node, no host repack loop. */
-/* ONE-CHANNEL mode (default ON): both wide buffers share stream 0. This GPU timeslices ACTIVE
-   channels (measured: dual-stream graph rounds 63.7us each vs 46us avg on one shared stream; in-app
-   the queue delay was ~95us/launch with 2 buffer streams + pool channels alive) — the classic
-   overlap intuition INVERTS when the channel scheduler round-robins. PUFFER_MG_ONESTREAM=0 restores
-   per-buffer streams. */
-static int wbf_onestream(void){ static int f=-1; if(f<0){ const char* e=getenv("PUFFER_MG_ONESTREAM");
-  f=(e!=NULL&&e[0]=='1')?1:0; } return f; }   /* default OFF: in-app the shared channel made the
-  buffers wait behind each other's copies (queue 95->119us/step) despite the microbenchmark win */
-static inline cudaStream_t wbf_stream(int b){ return g_mgbufst[wbf_onestream()?0:b]; }
 static void wbf_issue_chain(mgbufpool_t* p, int b, long s, int inclObs){
   const uint64_t G=0x9E3779B97F4A7C15ULL;
   long D=p->D,T=p->T,N=p->N,LH=p->LH; int H=p->H,L=p->L,A=p->A,B=256;
   long rb=p->rowBase[b], nb=p->rowN[b];
-  cudaStream_t st=wbf_stream(b); cublasHandle_t h=g_mgbufh[b]; cublasSetStream(h,st);
+  cudaStream_t st=g_mgbufst[b]; cublasHandle_t h=g_mgbufh[b]; cublasSetStream(h,st);
 
   int okind=p->obsKind, O=A+1, Hc=H;
   size_t wEncSz=(size_t)H*D;
@@ -3121,7 +3111,7 @@ static void mg_wide_bf_body(int b){
   long rb=p->rowBase[b], nb=p->rowN[b]; int elo=p->envLo[b], ehi=p->envHi[b];
   int E=1; { int tot=mg_env_threads_total(); if(tot<=0) tot=16;   /* wide buffers NEED env fan-out */
     if(tot>p->nbuf) E=tot/p->nbuf; if(E<1) E=1; }
-  cudaStream_t st=wbf_stream(b);
+  cudaStream_t st=g_mgbufst[b];
   int okind=p->obsKind, f32o=p->f32obs;
   float* pf[2]={p->hObsF32,p->hObsF32B}; int pc=p->startPc;
   const double* cur=p->obs0; double* nxt=p->hA;
@@ -3675,7 +3665,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
             KH((uintptr_t)g_wbf.dH1);KH((uintptr_t)g_wbf.dY3);KH((uintptr_t)g_wbf.dLg);
             KH((uintptr_t)g_wbf.dSt);KH((uintptr_t)g_wbf.dU8);KH((uintptr_t)g_wbf.rng);KH((uintptr_t)g_wbf.dTm);
             KH((uintptr_t)g_mgbp.hObsF32);KH((uintptr_t)g_mgbp.hObsF32B);KH((uintptr_t)g_mgbp.actPin);
-            KH((uintptr_t)g_wbf.flag);KH(wbf_onestream());
+            KH((uintptr_t)g_wbf.flag);
             KH((uintptr_t)dMGTraj);KH((uintptr_t)g_dcAct);KH((uintptr_t)dObsF);KH((uintptr_t)dO);
             KH((uintptr_t)g_mgbp.termPlane);
             #undef KH
@@ -3752,9 +3742,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_plugin_rollout_mingru(
           for(int b2=0;b2<nbuf;b2++) for(long s2=0;s2<(long)T;s2++){
             long gi=s2*(long)nbuf+b2; if(g_wbfg_ok[gi]!=0) continue;
             cudaGraph_t gr=NULL;
-            cudaStreamBeginCapture(wbf_stream(b2),cudaStreamCaptureModeThreadLocal);
+            cudaStreamBeginCapture(g_mgbufst[b2],cudaStreamCaptureModeThreadLocal);
             wbf_issue_chain(&g_mgbp,b2,s2,inclObs);
-            cudaError_t ce=cudaStreamEndCapture(wbf_stream(b2),&gr);
+            cudaError_t ce=cudaStreamEndCapture(g_mgbufst[b2],&gr);
             if(ce==cudaSuccess && gr && cudaGraphInstantiate(&g_wbfg[gi],gr,0)==cudaSuccess){
               g_wbfg_ok[gi]=1; cudaGraphDestroy(gr); }
             else { g_wbfg_ok[gi]=0; if(gr) cudaGraphDestroy(gr); cudaGetLastError(); }   /* leave 0:
@@ -4900,14 +4890,13 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mingru_ppo_grad(
       free(hlg);free(hnl);free(hnv);free(hol);free(had);free(hre);free(hov);
     }
     g_mbSinceRoll++;
-    /* side-stream fork (PUFFER_MG_BPTT_SIDE=0 disables): the weight-grad GEMMs/colsums below and the
+    /* side-stream fork: the weight-grad GEMMs/colsums below and the
        per-layer gWl in the bwd loop feed ONLY the final pack — run them on g_bs_st while the legacy
        chain continues. dDyAll ping-pongs (bg 82) so the side gWl of layer l reads one buffer while the
        chain's next scan writes the other; for L>2 an event guard makes the WAR timing-independent.
        Side colsums get their own partials (bg 83) — dCsPart stays with the chain's encoder colsum. */
     float* dDyAllB=NULL; float* dCsPartS=NULL; int side=0;
-    { static int sg=-1; if(sg<0){ const char* e=getenv("PUFFER_MG_BPTT_SIDE"); sg=(e&&e[0]=='0')?0:1; }
-      if(sg && !bf && L<=9){ dDyAllB=(float*)bg(82,4*T*B*3*H); dCsPartS=(float*)bg(83,4*CSUM_C*(H>A?H:A));
+    { if(!bf && L<=9){ dDyAllB=(float*)bg(82,4*T*B*3*H); dCsPartS=(float*)bg(83,4*CSUM_C*(H>A?H:A));
         side=(dDyAllB && dCsPartS && bs_init()); } }
     if(side) cudaEventRecord(g_bs_ev[0],0);   /* dDlAll/dDvalAll ready (k_mg_ppo_b above) */
     sgemm_rm(hbl,CUBLAS_OP_N,CUBLAS_OP_N,(int)TB,(int)H,(int)A, dDlAll,(int)A, dWDec,(int)H, dDhfAll,(int)H, 0.0f);
@@ -5197,17 +5186,14 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mingru_muon_resident(
      whole-muon is NOT eligible (big-H models, e.g. h128's 384×128 layer overflows shared — small models
      already have the better 1-launch k_muon_ns_fused). BIT-IDENTICAL to the plain streamed walk: same
      kernels, same order, per-segment chains are data-independent (disjoint weight slices), and the coef
-     doubles are the same host-computed values the immediate-arg kernels received. PUFFER_MUON_GRAPH=0
-     disables. */
-  static cudaStream_t g_must=NULL; static cudaGraphExec_t g_mgex=NULL; static int g_mgbad=-1;
+     doubles are the same host-computed values the immediate-arg kernels received. */
+  static cudaStream_t g_must=NULL; static cudaGraphExec_t g_mgex=NULL; static int g_mgbad=0;
   static double g_mgmx=0, g_mggs=0; static size_t g_mgP=0; static int g_mgex_valid=0;
-  if(g_mgbad<0){ const char* e=getenv("PUFFER_MUON_GRAPH"); g_mgbad=(e!=NULL&&e[0]=='0')?1:0; }   /* default ON (see rework note) */
   int mexPre; { const char* e=getenv("PUFFER_MUON_EXACT"); mexPre=(e!=NULL&&e[0]=='1'); }
   /* fused whole-muon eligibility (shape math only — mirrors the plain path's check below): when the
      fused kernel can take the whole step in ONE launch, the graph has nothing to win. */
   int fusedElig=0;
-  { static int fg=-1; if(fg<0){ const char* e=getenv("PUFFER_MUON_FUSED"); fg=(e&&e[0]=='0')?0:1; }
-    if(fg && !mexPre && L+6<=16){ long mx=0;
+  { if(!mexPre && L+6<=16){ long mx=0;
       long rr[16]; long cc2[16]; int nSeg=0;
       rr[nSeg]=(long)H; cc2[nSeg]=(long)D; nSeg++;
       for(size_t l=0;l<L;l++){ rr[nSeg]=3L*H; cc2[nSeg]=(long)H; nSeg++; }
@@ -5317,11 +5303,10 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mingru_muon_resident(
     int mex; { const char* e=getenv("PUFFER_MUON_EXACT"); mex=(e!=NULL&&e[0]=='1'); }
     /* fused whole-Muon step (small models): ONE launch replaces the ~155-launch streamed walk — at tiny
        shapes the walk is pure host-enqueue cost (pong: muon was 28% of the wall). Segment table uploaded
-       once (keyed on P); every matrix segment must fit the fused kernel's shared budget or we fall back.
-       PUFFER_MUON_FUSED=0 restores the streamed path. */
+       once (keyed on P); every matrix segment must fit the fused kernel's shared budget or we fall back
+       to the streamed path. */
     int fused=0;
-    { static int fg=-1; if(fg<0){ const char* e=getenv("PUFFER_MUON_FUSED"); fg=(e&&e[0]=='0')?0:1; }
-      if(fg && !mex && L+6<=16){   /* nSeg=L+6 slots — bound BEFORE filling (L>=11 would smash the
+    { if(!mex && L+6<=16){   /* nSeg=L+6 slots — bound BEFORE filling (L>=11 would smash the
                                         stack arrays below; such models fall back to the streamed path) */
         long so[16]; int sr[16], sc2[16]; int nSeg=0; long ofs2=0, mx=0;
         #define SEGM(r,c) do{ so[nSeg]=ofs2; sr[nSeg]=(int)(r); sc2[nSeg]=(int)(c); nSeg++; ofs2+=(long)(r)*(long)(c); }while(0)
@@ -5344,10 +5329,10 @@ extern "C" LEAN_EXPORT lean_obj_res lean_cuda_mingru_muon_resident(
         } } }
     if(!fused){
     cublasHandle_t mh=cu_handle(); cublasSetStream(mh,0);
-    /* concurrent per-matrix chains (PUFFER_MUON_CONC=0 restores sequential; exact path stays sequential).
+    /* concurrent per-matrix chains (the bit-exact path stays sequential).
        Per-matrix scratch slabs live in bg(80) — the shared rb2 scratch would race across streams. */
     int nMat=(int)L+3, mIdx=0;
-    int conc; { const char* e=getenv("PUFFER_MUON_CONC"); conc=(e==NULL||e[0]!='0') && !mex; }
+    int conc=!mex;   /* the bit-exact f64 path stays sequential (shared rb2 scratch) */
     size_t aX=((8*maxN+255)&~(size_t)255), aXt=aX+((4*maxN+255)&~(size_t)255),
            aA=aXt+((4*maxN+255)&~(size_t)255), aP2=aA+((4*maxSZA+255)&~(size_t)255),
            aQ2=aP2+((4*maxN+255)&~(size_t)255), aI=aQ2+((4*maxN+255)&~(size_t)255), slab=aI+256;
@@ -6467,8 +6452,7 @@ static int lstm_bptt_dev_R(const double* pp, const double* obsBd, const double* 
     size_t fs=((size_t)H4*SW + (size_t)rows*H)*sR, bs=((size_t)H4*SW + (size_t)rows*H4)*sR;
     size_t need=fs>bs?fs:bs; int dev=0; cudaGetDevice(&dev); int maxOptin=0;
     cudaDeviceGetAttribute(&maxOptin,cudaDevAttrMaxSharedMemoryPerBlockOptin,dev);
-    const char* off=getenv("PUFFER_LSTM_FUSED"); int disabled=(off && off[0]=='0');
-    if(!disabled && (size_t)maxOptin>=need){
+    if((size_t)maxOptin>=need){
       cudaError_t e1=cudaFuncSetAttribute(k_lstm_fwd_fused<R>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)fs);
       cudaError_t e2=cudaFuncSetAttribute(k_lstm_bwd_fused<R>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)bs);
       if(e1==cudaSuccess && e2==cudaSuccess){ fusedRows=rows; fwdSmem=fs; bwdSmem=bs; }
